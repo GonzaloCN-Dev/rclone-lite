@@ -4,8 +4,9 @@ $payload = Join-Path $PSScriptRoot "payload"
 
 $exe = Join-Path $root "build\RcloneLite.exe"
 $dll = Join-Path $root "build\slint_cpp.dll"
-$crt = Get-ChildItem "$env:ProgramFiles\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory |
+$crt = Get-ChildItem "$env:ProgramFiles\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT", "${env:ProgramFiles(x86)}\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory -ErrorAction SilentlyContinue |
     Where-Object { $_.FullName -notmatch "debug" } | Sort-Object FullName | Select-Object -Last 1
+if (-not $crt) { throw "No se encontró el runtime redistribuible de Visual C++ (VC\Redist\MSVC) en Build Tools / Visual Studio." }
 foreach ($f in @($exe, $dll)) { if (-not $f -or -not (Test-Path $f)) { throw "Falta: $f" } }
 
 Remove-Item $payload -Recurse -Force -ErrorAction SilentlyContinue
