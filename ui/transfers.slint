@@ -1,7 +1,7 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Backend } from "backend.slint";
-import { Icon, IconBtn, Btn, ProgressBar, Sep, EmptyState, Badge } from "widgets.slint";
+import { Icon, IconBtn, Btn, TextField, ProgressBar, Sep, EmptyState, Badge } from "widgets.slint";
 
 component Tab inherits Rectangle {
     in property <string> text;
@@ -148,6 +148,14 @@ export component TransferPanel inherits Rectangle {
                     y: 4px;
                     height: 28px;
                     compact: true;
+                    text: Backend.queue-paused ? "Reanudar cola" : "Pausar cola";
+                    kind: "ghost";
+                    clicked => { Backend.toggle-queue-pause(); }
+                }
+                if Backend.bottom-tab == 0 && Backend.active-transfers.length > 0: Btn {
+                    y: 4px;
+                    height: 28px;
+                    compact: true;
                     text: "Cancelar todo";
                     kind: "ghost";
                     clicked => { Backend.cancel-all(); }
@@ -226,7 +234,7 @@ export component TransferPanel inherits Rectangle {
                             }
                             ProgressBar {
                                 value: t.progress;
-                                tone: t.state == "error" ? Theme.danger : Theme.accent;
+                                tone: t.state == "error" ? Theme.danger : t.state == "queued" ? Theme.border : Theme.accent;
                             }
                             Text {
                                 text: t.detail;
@@ -242,8 +250,42 @@ export component TransferPanel inherits Rectangle {
                         }
                     }
                   }
-                  SpeedChart {
-                      width: 260px;
+                  VerticalLayout {
+                      width: 280px;
+                      spacing: 8px;
+                      SpeedChart { }
+                      Rectangle {
+                          background: Theme.surface2;
+                          border-radius: 8px;
+                          VerticalLayout {
+                              padding: 10px;
+                              spacing: 6px;
+                              Text {
+                                  text: Backend.motor-status;
+                                  font-size: 11px;
+                                  color: Theme.text-dim;
+                                  wrap: word-wrap;
+                              }
+                              Text {
+                                  text: "Límite de velocidad en vivo (motor RC)";
+                                  font-size: 10px;
+                                  color: Theme.text-faint;
+                              }
+                              HorizontalLayout {
+                                  spacing: 6px;
+                                  TextField {
+                                      value: Backend.rc-bwlimit-input;
+                                      placeholder: "2M, 512k o vacío";
+                                      edited(t) => { Backend.rc-bwlimit-input = t; }
+                                  }
+                                  Btn {
+                                      text: "Aplicar";
+                                      compact: true;
+                                      clicked => { Backend.apply-rc-bwlimit(); }
+                                  }
+                              }
+                          }
+                      }
                   }
                 }
             }

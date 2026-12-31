@@ -1,6 +1,11 @@
 #include "app.h"
 #include "close_policy.h"
+#include "daemon.h"
 #include "diagnostics.h"
+#include "queue.h"
+#include "rc.h"
+#include "secrets.h"
+#include "slots.h"
 
 #include <windows.h>
 
@@ -149,6 +154,7 @@ struct Task {
     bool auth_noted = false;
     int64_t bytes = 0, total = 0, files = 0;
     bool queued = false;
+    std::string conflict_key;
     std::vector<Step> saved_steps; // without temp files; used to restore the queue after a restart
     std::function<void()> retry;
     std::shared_ptr<PlanCollector> plan;
@@ -296,7 +302,8 @@ private:
     void save_queue() const;
     void restore_queue();
     size_t update_blockers() const;
-    void start_next_task();
+    void pump_queue();
+    void apply_rc_config_settings();
     void cancel_task(const std::shared_ptr<Task> &t);
     void cancel_all_tasks();
     void show_plan(const PlanCollector &plan, bool dry_sync_confirm, const std::string &job_name,
@@ -377,8 +384,12 @@ private:
     std::shared_ptr<slint::VectorModel<TransferRow>> active_model_ = std::make_shared<slint::VectorModel<TransferRow>>();
     std::shared_ptr<slint::VectorModel<TransferRow>> done_model_ = std::make_shared<slint::VectorModel<TransferRow>>();
     std::shared_ptr<slint::VectorModel<LogRow>> log_model_ = std::make_shared<slint::VectorModel<LogRow>>();
-    std::deque<PendingTask> pending_;
-    bool task_running_ = false;
+    std::vector<PendingTask> pending_;
+    QueueScheduler queue_sched_;
+    int running_tasks_ = 0;
+    bool queue_paused_ = false;
+    RcdDaemon daemon_;
+    std::string session_config_pass_;
     std::map<std::string, std::function<void()>> retry_actions_;
     std::shared_ptr<PlanCollector> last_plan_;
     std::shared_ptr<slint::VectorModel<PlanRow>> plan_rows_ = std::make_shared<slint::VectorModel<PlanRow>>();
@@ -570,9 +581,25 @@ std::string Controller::effective_exe_path() const
     return store_.settings.rclone_path.empty() ? Rclone::auto_detect() : store_.settings.rclone_path;
 }
 
+void Controller::apply_rc_config_settings()
+{
+    rc_.set_config_path(store_.settings.rclone_config_path);
+    std::string pass = session_config_pass_;
+    if (pass.empty() && !store_.settings.rclone_config_pass_enc.empty()) {
+        if (auto p = dpapi_unprotect(store_.settings.rclone_config_pass_enc))
+            pass = *p;
+    }
+    rc_.set_config_pass(pass);
+    if (store_.settings.use_rc_daemon && rc_.available())
+        daemon_.start(rc_.executable(), store_.settings.rclone_config_path, pass);
+    else
+        daemon_.stop();
+}
+
 void Controller::refresh_rclone_state()
 {
     rc_.set_executable(effective_exe_path());
+    apply_rc_config_settings();
     B().set_rclone_ok(rc_.available());
     B().set_winfsp_ok(plat::winfsp_installed());
     if (!rc_.available()) {
@@ -1366,31 +1393,50 @@ void Controller::start_task(std::shared_ptr<Task> t, std::vector<Step> steps,
         for (auto &s : t->saved_steps)
             s.temp_file.clear();
     }
-    t->queued = task_running_;
+    t->queued = true;
+    t->conflict_key = steps.empty() ? std::string() : QueueScheduler::conflict_key_for(steps.front().dst);
+    t->detail = "En cola…";
     tasks_.push_back(t);
+    pending_.push_back({ t, std::move(steps), std::move(on_done) });
     save_queue();
-    if (t->queued)
-        t->detail = "En cola: empezará cuando termine la transferencia actual";
     refresh_active();
     B().set_bottom_tab(0);
     B().set_bottom_open(true);
-    add_log("info", (t->queued ? "En cola: " : "") + t->title + "  (" + t->route + ")");
-
-    PendingTask p { t, std::move(steps), std::move(on_done) };
-    if (task_running_) {
-        pending_.push_back(std::move(p));
-        return;
-    }
-    launch_task(std::move(p));
+    add_log("info", "Encolado: " + t->title + "  (" + t->route + ")");
+    pump_queue();
 }
 
-void Controller::start_next_task()
+void Controller::pump_queue()
 {
-    if (task_running_ || pending_.empty())
-        return;
-    PendingTask p = std::move(pending_.front());
-    pending_.pop_front();
-    launch_task(std::move(p));
+    std::vector<RunningEntry> running;
+    for (const auto &t : tasks_)
+        if (!t->queued)
+            running.push_back({ t->id, t->conflict_key });
+
+    queue_sched_.clear();
+    queue_sched_.set_running(std::move(running));
+    queue_sched_.set_paused(queue_paused_);
+    for (const auto &p : pending_)
+        queue_sched_.enqueue({ p.task->id, priority_for_trigger(p.task->trigger), p.task->conflict_key });
+
+    std::vector<std::string> to_launch = queue_sched_.select_dispatchable(store_.settings.max_parallel_jobs);
+    std::vector<PendingTask> launching;
+    for (const auto &id : to_launch) {
+        auto it = std::find_if(pending_.begin(), pending_.end(), [&](const PendingTask &p) { return p.task->id == id; });
+        if (it != pending_.end()) {
+            launching.push_back(std::move(*it));
+            pending_.erase(it);
+        }
+    }
+
+    for (auto &p : pending_) {
+        p.task->queued = true;
+        p.task->detail = queue_paused_ ? "Cola en pausa: esperando reanudación"
+                                       : "En cola: esperando un hueco libre";
+    }
+    refresh_active();
+    for (auto &p : launching)
+        launch_task(std::move(p));
 }
 
 void Controller::cancel_task(const std::shared_ptr<Task> &t)
@@ -1402,9 +1448,11 @@ void Controller::cancel_task(const std::shared_ptr<Task> &t)
     }
     PendingTask p = std::move(*it);
     pending_.erase(it);
+    queue_sched_.remove(t->id);
     finish_task(t, false, true, "");
     if (p.on_done)
         p.on_done(false, true, "");
+    pump_queue();
 }
 
 void Controller::cancel_all_tasks()
@@ -1417,84 +1465,193 @@ void Controller::cancel_all_tasks()
 void Controller::launch_task(PendingTask pending)
 {
     auto t = pending.task;
-    task_running_ = true;
+    ++running_tasks_;
     t->queued = false;
     t->detail = "Iniciando…";
     t->start = std::chrono::steady_clock::now();
     refresh_active();
+    add_log("info", "Iniciada: " + t->title + "  (" + t->route + ")");
 
-    spawn([this, t, steps = std::move(pending.steps), on_done = std::move(pending.on_done)]() mutable {
+    const int max_parallel = std::max(1, std::min(8, store_.settings.max_parallel_jobs));
+    const bool use_rc = store_.settings.use_rc_daemon;
+    const std::string job_id = t->job_id;
+
+    spawn([this, t, steps = std::move(pending.steps), on_done = std::move(pending.on_done),
+           max_parallel, use_rc, job_id]() mutable {
         int64_t base_bytes = 0, base_total = 0, base_files = 0;
         bool ok = true;
         std::string err;
-        // One failing step (e.g. one unreachable destination) must not stop the other ones.
-        std::vector<std::string> failures;
-        for (auto &s : steps) {
-            if (t->handle.killed()) {
-                ok = false;
-                err = "Cancelado por el usuario.";
+
+        std::optional<NamedMutexLock> held_job_lock;
+        while (!job_id.empty() && !t->handle.killed()) {
+            auto candidate = acquire_named_mutex(job_run_mutex_name(job_id), 0);
+            if (candidate) {
+                held_job_lock = std::move(candidate);
                 break;
             }
-            if (!s.list_names.empty() && s.temp_file.empty()) {
-                s.temp_file = write_temp_lines(s.list_names);
-                if (s.temp_file.empty()) {
-                    failures.push_back("No se pudo crear la lista temporal de archivos.");
-                    continue;
-                }
-                s.opt.files_from = s.temp_file;
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
+
+        std::optional<NamedMutexLock> slot_lease;
+        while (!t->handle.killed()) {
+            auto s = acquire_transfer_slot(max_parallel, 200, nullptr);
+            if (s) {
+                slot_lease = std::move(s);
+                break;
             }
-            // Wait for a transfer started by a background job instead of failing.
-            s.opt.lock_wait_seconds = 3600;
-            PlanCollector step_plan;
-            if (s.opt.dry_run && t->plan)
-                s.opt.plan = &step_plan;
-            Stats last;
-            auto on_stats = [&](const Stats &st) {
-                last = st;
-                int64_t b = base_bytes + st.bytes, tot = base_total + st.total_bytes, f = base_files + st.transfers;
-                std::string detail = format_size(b) + " de " + format_size(tot) + "  ·  " + std::to_string(f) + " archivos";
-                if (!st.active.empty())
-                    detail += "  ·  " + st.active[0].name;
-                std::string sp = st.speed > 0 ? format_speed(st.speed) + "  ·  " + format_eta(st.eta) : "";
-                float prog = tot > 0 ? static_cast<float>(static_cast<double>(b) / static_cast<double>(tot)) : 0.f;
-                double speed = st.speed;
-                post([this, t, b, tot, f, detail, sp, prog, speed] {
-                    t->bytes = b;
-                    t->total = tot;
-                    t->files = f;
-                    t->detail = t->throttled ? detail + "  |  Google limita las peticiones" : detail;
-                    t->speed = sp;
-                    t->speed_val = speed;
-                    t->progress = prog;
-                    refresh_active();
-                });
-            };
-            auto on_log = [&, src = s.src, dst = s.dst](const std::string &level, const std::string &msg) {
-                if (level == "error" || level == "warning" || level == "notice" || level == "info")
-                    post([this, level, msg] { add_log(level, msg); });
-                if (is_throttle_message(msg))
-                    post([this, t, src, dst] { note_throttle(t, src, dst); });
-                if (is_auth_error(msg))
-                    post([this, t, src, dst] { note_auth_error(t, src, dst); });
-            };
-            OpResult r = s.file ? rc_.transfer_file(s.src, s.dst, s.mode == "move", s.opt, on_stats, on_log, &t->handle)
-                                : rc_.transfer(s.src, s.dst, s.opt, on_stats, on_log, &t->handle);
-            remove_temp_file(s.temp_file);
-            s.temp_file.clear();
-            if (s.opt.plan && r.ok)
-                t->plan->merge(std::move(step_plan), steps.size() > 1 ? s.dst : std::string());
-            base_bytes += last.bytes;
-            base_total += last.total_bytes;
-            base_files += last.transfers;
-            if (!r.ok) {
+        }
+
+        std::vector<std::string> failures;
+        if (!t->handle.killed() && slot_lease.has_value() && (job_id.empty() || held_job_lock.has_value())) {
+            for (auto &s : steps) {
                 if (t->handle.killed()) {
                     ok = false;
                     err = "Cancelado por el usuario.";
                     break;
                 }
-                failures.push_back(steps.size() > 1 ? s.dst + ": " + r.message : r.message);
+                if (!s.list_names.empty() && s.temp_file.empty()) {
+                    s.temp_file = write_temp_lines(s.list_names);
+                    if (s.temp_file.empty()) {
+                        failures.push_back("No se pudo crear la lista temporal de archivos.");
+                        continue;
+                    }
+                    s.opt.files_from = s.temp_file;
+                }
+                PlanCollector step_plan;
+                if (s.opt.dry_run && t->plan)
+                    s.opt.plan = &step_plan;
+
+                Stats last;
+                auto on_stats = [&](const Stats &st) {
+                    last = st;
+                    int64_t b = base_bytes + st.bytes, tot = base_total + st.total_bytes, f = base_files + st.transfers;
+                    std::string detail = format_size(b) + " de " + format_size(tot) + "  ·  " + std::to_string(f) + " archivos";
+                    if (!st.active.empty())
+                        detail += "  ·  " + st.active[0].name;
+                    std::string sp = st.speed > 0 ? format_speed(st.speed) + "  ·  " + format_eta(st.eta) : "";
+                    float prog = tot > 0 ? static_cast<float>(static_cast<double>(b) / static_cast<double>(tot)) : 0.f;
+                    double speed = st.speed;
+                    post([this, t, b, tot, f, detail, sp, prog, speed] {
+                        t->bytes = b;
+                        t->total = tot;
+                        t->files = f;
+                        t->detail = t->throttled ? detail + "  |  El proveedor limita las peticiones" : detail;
+                        t->speed = sp;
+                        t->speed_val = speed;
+                        t->progress = prog;
+                        refresh_active();
+                    });
+                };
+                auto on_log = [this, t, src = s.src, dst = s.dst](const std::string &level, const std::string &msg) {
+                    if (level == "error" || level == "warning" || level == "notice" || level == "info")
+                        post([this, level, msg] { add_log(level, msg); });
+                    if (is_throttle_message(msg))
+                        post([this, t, src, dst] { note_throttle(t, src, dst); });
+                    if (is_auth_error(msg))
+                        post([this, t, src, dst] { note_auth_error(t, src, dst); });
+                };
+
+                RcClient rc_client("", "", "");
+                const bool rc_ready = use_rc && daemon_.get_client(rc_client);
+                const BackendChoice choice = choose_execution_backend(
+                    s.opt, rc_ready, rc_.will_auto_tune(s.src, s.dst, s.opt), s.file);
+
+                OpResult r;
+                if (choice.backend == ExecBackend::rc_async) {
+                    std::string why;
+                    auto blocks = rc_options_blocks(s.opt, why);
+                    const std::string endpoint = s.mode == "sync" ? "sync/sync" : s.mode == "move" ? "sync/move" : "sync/copy";
+                    nlohmann::json payload = { { "srcFs", s.src }, { "dstFs", s.dst } };
+                    if (blocks)
+                        for (auto it = blocks->begin(); it != blocks->end(); ++it)
+                            payload[it.key()] = it.value();
+
+                    std::string start_err;
+                    const std::string group = "rl/" + t->id;
+                    const int64_t rc_jobid = blocks
+                        ? rc_client.start_async_job(endpoint, payload, group, start_err) : 0;
+
+                    if (rc_jobid <= 0) {
+                        r = { false, "No se pudo iniciar en el motor en segundo plano: " +
+                                         (start_err.empty() ? why : start_err) };
+                    } else {
+                        on_log("info", "Tarea ejecutándose en el motor en segundo plano (RC, trabajo " +
+                                           std::to_string(rc_jobid) + ")");
+                        bool finished = false, success = false, cancelled_rc = false;
+                        std::string rc_err, initial_exec_id;
+                        int comm_failures = 0;
+                        while (!finished) {
+                            if (t->handle.killed()) {
+                                rc_client.stop_job(rc_jobid);
+                                cancelled_rc = true;
+                                break;
+                            }
+                            std::string comm;
+                            auto stj = rc_client.stats_for_group(group, &comm);
+                            if (stj)
+                                on_stats(RcClient::stats_from_rc_json(*stj));
+
+                            std::string jerr;
+                            auto st = rc_client.job_status(rc_jobid, &jerr);
+                            if (st.ok) {
+                                comm_failures = 0;
+                                if (initial_exec_id.empty())
+                                    initial_exec_id = st.execute_id;
+                                if (!initial_exec_id.empty() && !st.execute_id.empty() && st.execute_id != initial_exec_id) {
+                                    rc_err = "El motor en segundo plano se reinició durante la transferencia.";
+                                    break;
+                                }
+                                if (st.finished) {
+                                    finished = true;
+                                    success = st.success;
+                                    if (!st.success)
+                                        rc_err = st.error.empty() ? "La tarea en segundo plano terminó con error." : st.error;
+                                    break;
+                                }
+                            } else {
+                                ++comm_failures;
+                                if (comm_failures >= 5) {
+                                    rc_err = "Se perdió la conexión con el motor en segundo plano durante la transferencia.";
+                                    break;
+                                }
+                            }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                        }
+                        if (cancelled_rc || t->handle.killed()) {
+                            r = { false, "Cancelado por el usuario." };
+                        } else if (finished && success) {
+                            r = { true, {} };
+                        } else {
+                            r = { false, rc_err.empty() ? "La transferencia en segundo plano no se completó." : rc_err };
+                        }
+                    }
+                } else {
+                    on_log("info", "Modo directo (CLI): " + choice.reason);
+                    r = s.file ? rc_.transfer_file(s.src, s.dst, s.mode == "move", s.opt, on_stats, on_log, &t->handle)
+                               : rc_.transfer(s.src, s.dst, s.opt, on_stats, on_log, &t->handle);
+                }
+
+                remove_temp_file(s.temp_file);
+                s.temp_file.clear();
+                if (s.opt.plan && r.ok)
+                    t->plan->merge(std::move(step_plan), steps.size() > 1 ? s.dst : std::string());
+                base_bytes += last.bytes;
+                base_total += last.total_bytes;
+                base_files += last.transfers;
+                if (!r.ok) {
+                    if (t->handle.killed()) {
+                        ok = false;
+                        err = "Cancelado por el usuario.";
+                        break;
+                    }
+                    failures.push_back(steps.size() > 1 ? s.dst + ": " + r.message : r.message);
+                }
             }
+        } else {
+            ok = false;
+            err = "Cancelado por el usuario.";
         }
+
         if (!failures.empty()) {
             ok = false;
             err = failures.front();
@@ -1510,23 +1667,22 @@ void Controller::launch_task(PendingTask pending)
             remove_temp_file(s.temp_file);
         bool cancelled = t->handle.killed();
         post([this, t, ok, cancelled, err, on_done, base_bytes, base_files]() mutable {
+            --running_tasks_;
             if (base_bytes > t->bytes)
                 t->bytes = base_bytes;
             if (base_files > t->files)
                 t->files = base_files;
-            task_running_ = false;
             finish_task(t, ok, cancelled, err);
             if (on_done)
                 on_done(ok, cancelled, err);
-            start_next_task();
+            pump_queue();
         });
     });
 }
 
 size_t Controller::update_blockers() const
 {
-    // A background job runs in another process, so only the shared transfer lock reveals it.
-    return tasks_.size() + (tasks_.empty() && transfer_lock_busy() ? 1 : 0);
+    return tasks_.size() + (transfer_lock_busy() ? 1 : 0);
 }
 
 namespace {
@@ -3491,6 +3647,33 @@ void Controller::bind_callbacks()
                 cancel_task(t);
     });
     b.on_cancel_all([this] { cancel_all_tasks(); });
+    b.on_toggle_queue_pause([this] {
+        queue_paused_ = !queue_paused_;
+        B().set_queue_paused(queue_paused_);
+        pump_queue();
+    });
+    b.on_apply_rc_bwlimit([this] {
+        const std::string spec = trim(T(B().get_rc_bwlimit_input()));
+        if (!valid_bwlimit(spec)) {
+            toast("Formato de límite no válido. Usa p. ej. 2M, 512k u horarios como 09:00,2M 18:00,off.", true);
+            return;
+        }
+        RcClient client("", "", "");
+        if (!daemon_.get_client(client)) {
+            toast("El motor en segundo plano no está activo. El límite en vivo solo se aplica a tareas que corren en él.", true);
+            return;
+        }
+        toast("Aplicando límite en vivo…");
+        spawn([this, client, spec] {
+            OpResult r = client.set_bwlimit_live(spec);
+            post([this, r] {
+                if (r.ok)
+                    toast("Límite de velocidad del motor en segundo plano actualizado.");
+                else
+                    toast("No se pudo aplicar el límite: " + r.message, true);
+            });
+        });
+    });
     b.on_retry_transfer([this](slint::SharedString id) {
         auto it = retry_actions_.find(T(id));
         if (it == retry_actions_.end())
@@ -3604,6 +3787,12 @@ void Controller::start()
 
     poll_timer_.start(slint::TimerMode::Repeated, std::chrono::seconds(1), [this] {
         ++tick_;
+        if (tick_ % 2 == 0) {
+            B().set_motor_status(S(store_.settings.use_rc_daemon
+                ? daemon_.status_text()
+                : "Motor directo (CLI): sin demonio en segundo plano"));
+            B().set_queue_paused(queue_paused_);
+        }
         handle_retry_requests();
         sample_speed();
         if (tick_ == 6 && store_.settings.auto_update)
@@ -3624,6 +3813,7 @@ void Controller::shutdown()
 {
     for (auto &t : tasks_)
         t->handle.kill();
+    daemon_.stop();
     for (auto &[id, rt] : mount_rt_)
         if (rt.handle)
             rt.handle->kill();

@@ -560,11 +560,9 @@ bool Store::save_for_jobs(const std::vector<std::string> &job_ids)
     if (!mounts_json_text.empty())
         put(L"mounts.json", mounts_json_text);
 
+    // Deliberately does NOT mutate this->jobs or this->history: callers (e.g. run_due_jobs_unlocked)
+    // iterate over store.jobs by reference while calling save_for_jobs, so mutating containers would dangle them.
     save_error = failed;
-    if (failed.empty()) {
-        jobs = disk_jobs;
-        history = merged_history;
-    }
     return failed.empty();
 }
 

@@ -49,7 +49,9 @@ public:
     void set_process_runner_for_tests(LongProcessRunner fn, HttpTransport probe_transport, double backoff_scale = 0.05);
 
 private:
+    void stop_locked();
     void supervise(std::string exe, std::string config_path, std::string config_pass);
+    std::mutex lifecycle_mu_;
 
     mutable std::mutex mu_;
     std::condition_variable cv_;

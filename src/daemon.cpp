@@ -57,7 +57,8 @@ RcdDaemon::~RcdDaemon()
 void RcdDaemon::start(const std::string &rclone_exe, const std::string &config_path,
                       const std::string &config_pass)
 {
-    stop();
+    std::lock_guard life(lifecycle_mu_);
+    stop_locked();
     stop_.store(false);
     {
         std::lock_guard lk(mu_);
@@ -68,6 +69,12 @@ void RcdDaemon::start(const std::string &rclone_exe, const std::string &config_p
 }
 
 void RcdDaemon::stop()
+{
+    std::lock_guard life(lifecycle_mu_);
+    stop_locked();
+}
+
+void RcdDaemon::stop_locked()
 {
     stop_.store(true);
     cv_.notify_all();

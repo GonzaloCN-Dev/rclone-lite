@@ -155,6 +155,11 @@ export global Backend {
     callback cancel-all();
     callback clear-done();
     callback clear-logs();
+    in property <bool> queue-paused: false;
+    callback toggle-queue-pause();
+    in property <string> motor-status;
+    in-out property <string> rc-bwlimit-input: "";
+    callback apply-rc-bwlimit();
 
     // Settings
     in-out property <string> set-rclone-path;

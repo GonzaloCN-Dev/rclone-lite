@@ -1,5 +1,6 @@
 #include "scheduler.h"
 #include "secrets.h"
+#include "slots.h"
 
 #include <windows.h>
 
@@ -91,16 +92,27 @@ int run_due_jobs_unlocked(Store &store, Rclone &rclone, int64_t now, std::vector
     for (auto &job : store.jobs) {
         if (!schedule_is_due(job.schedule, now))
             continue;
+        // Per-Job cross-process mutex: never run the same scheduled job in GUI and headless at once.
+        auto job_lock = acquire_named_mutex(job_run_mutex_name(job.id), 0);
+        if (!job_lock)
+            continue;
         ++run.jobs;
 
         // Claim this occurrence before starting work, so a second minute tick cannot duplicate it.
         job.schedule.last_run = now;
         job.last_run = now;
         job.last_status.clear();
-        if (!store.save()) {
+        if (!store.save_for_jobs({ job.id })) {
             ++failures;
             plat::log_error("No se pudo guardar antes del trabajo programado «" + job.name + "»: " +
                             store.save_error);
+            continue;
+        }
+
+        auto slot_lease = acquire_transfer_slot(store.settings.max_parallel_jobs, 600 * 1000, nullptr);
+        if (!slot_lease) {
+            ++failures;
+            plat::log_error("No se obtuvo hueco de transferencia para el trabajo programado «" + job.name + "».");
             continue;
         }
 
@@ -154,7 +166,7 @@ int run_due_jobs_unlocked(Store &store, Rclone &rclone, int64_t now, std::vector
         history.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         history.error = errors.size() > 500 ? errors.substr(0, 500) : errors;
         store.add_history(std::move(history));
-        if (!store.save()) {
+        if (!store.save_for_jobs({ job.id })) {
             ++failures;
             plat::log_error("No se pudo guardar el resultado del trabajo programado «" + job.name + "»: " +
                             store.save_error);

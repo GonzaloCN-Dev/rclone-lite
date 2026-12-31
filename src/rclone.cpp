@@ -798,11 +798,14 @@ bool Rclone::will_auto_tune(const std::string &src, const std::string &dst, cons
 ProcessResult Rclone::run_cli(std::vector<std::string> args, const LineCallback &on_stdout,
                               const LineCallback &on_stderr, ProcessHandle *handle) const
 {
-    if (!config_path_.empty())
-        args.push_back("--config=" + config_path_);
     RunProcessOptions opts;
-    if (!config_pass_.empty())
-        opts.env_overrides.push_back({ L"RCLONE_CONFIG_PASS", utf8_to_wide(config_pass_) });
+    {
+        std::lock_guard<std::mutex> lk(cfg_mu_);
+        if (!config_path_.empty())
+            args.push_back("--config=" + config_path_);
+        if (!config_pass_.empty())
+            opts.env_overrides.push_back({ L"RCLONE_CONFIG_PASS", utf8_to_wide(config_pass_) });
+    }
     if (test_runner_)
         return test_runner_(exe_, args, on_stdout, on_stderr, handle, opts);
     return run_process(exe_, args, on_stdout, on_stderr, handle, opts);

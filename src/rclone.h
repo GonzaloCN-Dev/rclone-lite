@@ -161,10 +161,10 @@ public:
     const std::string &executable() const { return exe_; }
     static std::string auto_detect();
 
-    void set_config_path(std::string p) { config_path_ = std::move(p); }
-    const std::string &config_path() const { return config_path_; }
-    void set_config_pass(std::string pass) { config_pass_ = std::move(pass); }
-    const std::string &config_pass() const { return config_pass_; }
+    void set_config_path(std::string p) { std::lock_guard<std::mutex> lk(cfg_mu_); config_path_ = std::move(p); }
+    std::string config_path() const { std::lock_guard<std::mutex> lk(cfg_mu_); return config_path_; }
+    void set_config_pass(std::string pass) { std::lock_guard<std::mutex> lk(cfg_mu_); config_pass_ = std::move(pass); }
+    std::string config_pass() const { std::lock_guard<std::mutex> lk(cfg_mu_); return config_pass_; }
 
     bool will_auto_tune(const std::string &src, const std::string &dst, const TransferOptions &opt) const;
 
@@ -248,6 +248,7 @@ private:
     std::string exe_;
     std::string config_path_;
     std::string config_pass_;
+    mutable std::mutex cfg_mu_;
     ProcessRunnerFn test_runner_;
     std::atomic<bool> auto_tune_ { true };
     mutable std::mutex types_mu_;
