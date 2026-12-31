@@ -2,6 +2,7 @@
 #include <cstring>
 #include <string>
 
+#include "config_crypto.h"
 #include "platform.h"
 #include "scheduler.h"
 
@@ -12,7 +13,9 @@ int main(int argc, char **argv)
     bool hidden = false;
     bool run_due_jobs = false;
     for (int i = 1; i < argc; ++i)
-        if (std::strncmp(argv[i], "rclonelite://", 13) == 0) {
+        if (std::strcmp(argv[i], "--config-pass-helper") == 0) {
+            return rl::run_config_pass_helper_main();
+        } else if (std::strncmp(argv[i], "rclonelite://", 13) == 0) {
             std::string id;
             if (rl::parse_retry_uri(argv[i], id))
                 rl::queue_retry_request(id);

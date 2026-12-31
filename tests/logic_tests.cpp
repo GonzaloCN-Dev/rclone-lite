@@ -225,6 +225,7 @@ int main()
     run_rc_tests();
     run_daemon_tests();
     run_queue_tests();
+    run_config_crypto_tests();
 
     std::cout << "All logic tests passed.\n";
     return 0;

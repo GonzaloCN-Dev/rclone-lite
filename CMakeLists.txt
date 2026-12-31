@@ -47,6 +47,7 @@ add_executable(RcloneLite WIN32
     src/rc.cpp
     src/daemon.cpp
     src/queue.cpp
+    src/config_crypto.cpp
     resources/app.rc
 )
 
@@ -79,8 +80,10 @@ if(BUILD_TESTING)
         tests/rc_tests.cpp
         tests/daemon_tests.cpp
         tests/queue_tests.cpp
+        tests/config_crypto_tests.cpp
         src/daemon.cpp
         src/queue.cpp
+        src/config_crypto.cpp
         src/diagnostics.cpp
         src/passwords.cpp
         src/platform.cpp
@@ -103,6 +106,7 @@ if(BUILD_TESTING)
     add_executable(RcloneLiteRcloneIntegrationTests
         tests/rclone_integration_tests.cpp
         tests/rc_live_tests.cpp
+        src/config_crypto.cpp
         src/daemon.cpp
         src/diagnostics.cpp
         src/passwords.cpp
