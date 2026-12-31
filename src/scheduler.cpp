@@ -1,4 +1,5 @@
 #include "scheduler.h"
+#include "secrets.h"
 
 #include <windows.h>
 
@@ -488,6 +489,11 @@ int run_scheduled_jobs_headless()
         return 2;
     }
     rclone.set_auto_tune(store.settings.auto_tune);
+    rclone.set_config_path(store.settings.rclone_config_path);
+    if (!store.settings.rclone_config_pass_enc.empty()) {
+        if (auto pass = dpapi_unprotect(store.settings.rclone_config_pass_enc))
+            rclone.set_config_pass(*pass);
+    }
     rclone.set_remote_types(rclone.list_remotes());
     std::vector<BackgroundFailure> failed;
     const int result = run_due_jobs(store, rclone, now_unix(), &failed);

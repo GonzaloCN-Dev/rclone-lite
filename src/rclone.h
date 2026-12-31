@@ -161,6 +161,22 @@ public:
     const std::string &executable() const { return exe_; }
     static std::string auto_detect();
 
+    void set_config_path(std::string p) { config_path_ = std::move(p); }
+    const std::string &config_path() const { return config_path_; }
+    void set_config_pass(std::string pass) { config_pass_ = std::move(pass); }
+    const std::string &config_pass() const { return config_pass_; }
+
+    bool will_auto_tune(const std::string &src, const std::string &dst, const TransferOptions &opt) const;
+
+    using ProcessRunnerFn = std::function<ProcessResult(const std::string &, const std::vector<std::string> &,
+                                                        const LineCallback &, const LineCallback &,
+                                                        ProcessHandle *, const RunProcessOptions &)>;
+    void set_process_runner_for_tests(ProcessRunnerFn fn) { test_runner_ = std::move(fn); }
+
+    // Runs exe_ args with --config and RCLONE_CONFIG_PASS applied; exposed for internal transfer helpers.
+    ProcessResult run_cli(std::vector<std::string> args, const LineCallback &on_stdout = {},
+                          const LineCallback &on_stderr = {}, ProcessHandle *handle = nullptr) const;
+
     bool available() const { return !exe_.empty(); }
 
     // Adds provider-specific speed flags (e.g. Google Drive pacing) to transfers.
@@ -230,6 +246,9 @@ public:
 
 private:
     std::string exe_;
+    std::string config_path_;
+    std::string config_pass_;
+    ProcessRunnerFn test_runner_;
     std::atomic<bool> auto_tune_ { true };
     mutable std::mutex types_mu_;
     std::map<std::string, std::string> remote_types_;

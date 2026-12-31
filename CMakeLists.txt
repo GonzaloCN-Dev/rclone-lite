@@ -44,6 +44,7 @@ add_executable(RcloneLite WIN32
     src/secrets.cpp
     src/passwords.cpp
     src/slots.cpp
+    src/rc.cpp
     resources/app.rc
 )
 
@@ -72,6 +73,7 @@ if(BUILD_TESTING)
         tests/secrets_tests.cpp
         tests/slots_tests.cpp
         tests/store_mp_tests.cpp
+        tests/rclone_config_tests.cpp
         src/diagnostics.cpp
         src/passwords.cpp
         src/platform.cpp
@@ -93,10 +95,13 @@ if(BUILD_TESTING)
     add_executable(RcloneLiteRcloneIntegrationTests
         tests/rclone_integration_tests.cpp
         src/diagnostics.cpp
+        src/passwords.cpp
         src/platform.cpp
         src/proc.cpp
+        src/rc.cpp
         src/rclone.cpp
         src/scheduler.cpp
+        src/secrets.cpp
         src/slots.cpp
         src/store.cpp
     )
