@@ -71,6 +71,7 @@ if(BUILD_TESTING)
         tests/proc_tests.cpp
         tests/secrets_tests.cpp
         tests/slots_tests.cpp
+        tests/store_mp_tests.cpp
         src/diagnostics.cpp
         src/passwords.cpp
         src/platform.cpp

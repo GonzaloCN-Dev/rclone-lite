@@ -2,8 +2,9 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <string>
 
-inline void test_require(bool condition, const char *message)
+inline void test_require(bool condition, const std::string &message)
 {
     if (!condition) {
         std::cerr << "FAILED: " << message << std::endl;

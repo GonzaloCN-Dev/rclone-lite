@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <ctime>
 #include <filesystem>
@@ -12,6 +13,7 @@
 
 #include <nlohmann/json.hpp>
 #include "jsonutil.h"
+#include "slots.h"
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
@@ -116,6 +118,7 @@ bool read_file(const fs::path &p, std::string &out)
 // Replaces `p` in one step and keeps the previous valid version as "<p>.bak".
 bool write_file_atomic(const fs::path &p, const std::string &data)
 {
+    static std::atomic<unsigned long long> seq { 1 };
     std::error_code ec;
     std::string current;
     bool had = read_file(p, current);
@@ -130,7 +133,8 @@ bool write_file_atomic(const fs::path &p, const std::string &data)
     }
 
     fs::path tmp = p;
-    tmp += L".tmp";
+    tmp += L"." + std::to_wstring(GetCurrentProcessId()) + L"." +
+           std::to_wstring(seq.fetch_add(1)) + L".tmp";
     bool wrote = false;
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
@@ -143,6 +147,140 @@ bool write_file_atomic(const fs::path &p, const std::string &data)
         return false;
     }
     return true;
+}
+
+Settings settings_from_json(const json &j)
+{
+    Settings s;
+    s.rclone_path = jv(j, "rclone_path", "");
+    s.dark_theme = jv(j, "dark_theme", true);
+    s.transfers = jv(j, "transfers", 4);
+    s.checkers = jv(j, "checkers", 8);
+    s.confirm_delete = jv(j, "confirm_delete", true);
+    s.notify_done = jv(j, "notify_done", true);
+    s.notify_failures = jv(j, "notify_failures", true);
+    s.minimize_to_tray = jv(j, "minimize_to_tray", false);
+    s.auto_update = jv(j, "auto_update", true);
+    s.auto_tune = jv(j, "auto_tune", true);
+    s.update_existing = jv(j, "update_existing", false);
+    s.background_schedules = jv(j, "background_schedules", false);
+    s.max_parallel_jobs = std::clamp(jv(j, "max_parallel_jobs", 2), 1, 8);
+    s.use_rc_daemon = jv(j, "use_rc_daemon", true);
+    s.use_managed_rclone = jv(j, "use_managed_rclone", false);
+    s.rclone_managed_version = jv(j, "rclone_managed_version", std::string("v1.76.0"));
+    s.rclone_config_path = jv(j, "rclone_config_path", "");
+    s.rclone_config_pass_enc = jv(j, "rclone_config_pass_enc", "");
+    s.bwlimit = jv(j, "bwlimit", "");
+    s.extra_flags = jv(j, "extra_flags", "");
+    return s;
+}
+
+json settings_to_json(const Settings &s)
+{
+    return { { "rclone_path", s.rclone_path },
+             { "dark_theme", s.dark_theme },
+             { "transfers", s.transfers },
+             { "checkers", s.checkers },
+             { "confirm_delete", s.confirm_delete },
+             { "notify_done", s.notify_done },
+             { "notify_failures", s.notify_failures },
+             { "minimize_to_tray", s.minimize_to_tray },
+             { "auto_update", s.auto_update },
+             { "auto_tune", s.auto_tune },
+             { "update_existing", s.update_existing },
+             { "background_schedules", s.background_schedules },
+             { "max_parallel_jobs", s.max_parallel_jobs },
+             { "use_rc_daemon", s.use_rc_daemon },
+             { "use_managed_rclone", s.use_managed_rclone },
+             { "rclone_managed_version", s.rclone_managed_version },
+             { "rclone_config_path", s.rclone_config_path },
+             { "rclone_config_pass_enc", s.rclone_config_pass_enc },
+             { "bwlimit", s.bwlimit },
+             { "extra_flags", s.extra_flags } };
+}
+
+json jobs_to_json(const std::vector<Job> &jobs)
+{
+    json arr = json::array();
+    for (const auto &j : jobs)
+        arr.push_back(job_to_json(j));
+    return arr;
+}
+
+json history_to_json(const std::vector<HistoryEntry> &history)
+{
+    json arr = json::array();
+    for (const auto &h : history)
+        arr.push_back({ { "time", h.time }, { "job", h.job }, { "mode", h.mode }, { "source", h.source },
+                        { "destination", h.destination }, { "status", h.status }, { "trigger", h.trigger },
+                        { "bytes", h.bytes }, { "files", h.files }, { "seconds", h.seconds }, { "error", h.error } });
+    return arr;
+}
+
+std::string history_key(const HistoryEntry &h)
+{
+    return std::to_string(h.time) + "\n" + h.job + "\n" + h.destination + "\n" + h.status + "\n" + h.trigger;
+}
+
+std::vector<HistoryEntry> parse_history_json(const json &j)
+{
+    std::vector<HistoryEntry> out;
+    if (!j.is_array())
+        return out;
+    for (const auto &e : j) {
+        if (!e.is_object())
+            continue;
+        HistoryEntry h;
+        h.time = jv(e, "time", static_cast<int64_t>(0));
+        h.job = jv(e, "job", "");
+        h.mode = jv(e, "mode", "");
+        h.source = jv(e, "source", "");
+        h.destination = jv(e, "destination", "");
+        h.status = jv(e, "status", "");
+        h.trigger = jv(e, "trigger", "manual");
+        h.bytes = jv(e, "bytes", static_cast<int64_t>(0));
+        h.files = jv(e, "files", static_cast<int64_t>(0));
+        h.seconds = jv(e, "seconds", 0.0);
+        h.error = jv(e, "error", "");
+        out.push_back(std::move(h));
+    }
+    return out;
+}
+
+// Reads a JSON file without producing .corrupt side effects (used inside the merge critical section).
+bool read_json_quiet(const fs::path &p, json &out)
+{
+    std::string text;
+    if (!read_file(p, text))
+        return false;
+    json j = json::parse(text, nullptr, false);
+    if (j.is_discarded())
+        return false;
+    out = std::move(j);
+    return true;
+}
+
+std::vector<HistoryEntry> merge_histories(const std::vector<HistoryEntry> &local,
+                                          const std::vector<HistoryEntry> &disk)
+{
+    std::vector<HistoryEntry> out;
+    std::vector<char> used(disk.size(), 0);
+    std::vector<std::string> local_keys;
+    local_keys.reserve(local.size());
+    for (const auto &h : local)
+        local_keys.push_back(history_key(h));
+    for (size_t i = 0; i < disk.size(); ++i)
+        if (std::find(local_keys.begin(), local_keys.end(), history_key(disk[i])) != local_keys.end())
+            used[i] = 1;
+    // Local (most recent) entries first, then any disk entries not already represented locally.
+    out = local;
+    for (size_t i = 0; i < disk.size(); ++i)
+        if (!used[i])
+            out.push_back(disk[i]);
+    std::sort(out.begin(), out.end(), [](const HistoryEntry &a, const HistoryEntry &b) { return a.time > b.time; });
+    if (out.size() > kMaxHistory)
+        out.resize(kMaxHistory);
+    return out;
 }
 
 // Reads <dir>/<name> as a JSON array or object. An unreadable file is never silently replaced by
@@ -257,22 +395,8 @@ void Store::load()
     json j;
     warnings.clear();
 
-    if (load_json(dir, L"settings.json", false, j, warnings)) {
-        settings.rclone_path = jv(j, "rclone_path", "");
-        settings.dark_theme = jv(j, "dark_theme", true);
-        settings.transfers = jv(j, "transfers", 4);
-        settings.checkers = jv(j, "checkers", 8);
-        settings.confirm_delete = jv(j, "confirm_delete", true);
-        settings.notify_done = jv(j, "notify_done", true);
-        settings.notify_failures = jv(j, "notify_failures", true);
-        settings.minimize_to_tray = jv(j, "minimize_to_tray", false);
-        settings.auto_update = jv(j, "auto_update", true);
-        settings.auto_tune = jv(j, "auto_tune", true);
-        settings.update_existing = jv(j, "update_existing", false);
-        settings.background_schedules = jv(j, "background_schedules", false);
-        settings.bwlimit = jv(j, "bwlimit", "");
-        settings.extra_flags = jv(j, "extra_flags", "");
-    }
+    if (load_json(dir, L"settings.json", false, j, warnings))
+        settings = settings_from_json(j);
 
     jobs.clear();
     if (load_json(dir, L"jobs.json", true, j, warnings))
@@ -317,6 +441,11 @@ void Store::load()
 
 bool Store::save() const
 {
+    auto lock = acquire_named_mutex(store_lock_mutex_name(), 5000);
+    if (!lock) {
+        save_error = "bloqueo de almacén ocupado";
+        return false;
+    }
     fs::path dir = fs::path(utf8_to_wide(data_dir()));
     std::string failed;
     auto put = [&](const wchar_t *name, const std::string &data) {
@@ -324,41 +453,27 @@ bool Store::save() const
             failed += (failed.empty() ? "" : ", ") + wide_to_utf8(name);
     };
 
-    json s = { { "rclone_path", settings.rclone_path },
-               { "dark_theme", settings.dark_theme },
-               { "transfers", settings.transfers },
-               { "checkers", settings.checkers },
-               { "confirm_delete", settings.confirm_delete },
-               { "notify_done", settings.notify_done },
-               { "notify_failures", settings.notify_failures },
-               { "minimize_to_tray", settings.minimize_to_tray },
-               { "auto_update", settings.auto_update },
-               { "auto_tune", settings.auto_tune },
-               { "update_existing", settings.update_existing },
-               { "background_schedules", settings.background_schedules },
-               { "bwlimit", settings.bwlimit },
-               { "extra_flags", settings.extra_flags } };
-    put(L"settings.json", s.dump(2, ' ', false, json::error_handler_t::replace));
+    // Merge with any concurrent updates made by a background process under StoreLock.
+    std::vector<Job> out_jobs = jobs;
+    std::vector<HistoryEntry> out_history = history;
+    json dj;
+    if (read_json_quiet(dir / L"jobs.json", dj) && dj.is_array()) {
+        for (const auto &e : dj) {
+            Job dj_job = job_from_json(e);
+            for (auto &local : out_jobs)
+                if (local.id == dj_job.id && dj_job.last_run > local.last_run) {
+                    local.last_run = dj_job.last_run;
+                    local.last_status = dj_job.last_status;
+                    local.schedule.last_run = dj_job.schedule.last_run;
+                }
+        }
+    }
+    if (read_json_quiet(dir / L"history.json", dj))
+        out_history = merge_histories(history, parse_history_json(dj));
 
-    json jobs_j = json::array();
-    for (const auto &j : jobs)
-        jobs_j.push_back(job_to_json(j));
-    put(L"jobs.json", jobs_j.dump(2, ' ', false, json::error_handler_t::replace));
-
-    json hist = json::array();
-    for (const auto &h : history)
-        hist.push_back({ { "time", h.time },
-                         { "job", h.job },
-                         { "mode", h.mode },
-                         { "source", h.source },
-                         { "destination", h.destination },
-                         { "status", h.status },
-                         { "trigger", h.trigger },
-                         { "bytes", h.bytes },
-                         { "files", h.files },
-                         { "seconds", h.seconds },
-                         { "error", h.error } });
-    put(L"history.json", hist.dump(1, ' ', false, json::error_handler_t::replace));
+    put(L"settings.json", settings_to_json(settings).dump(2, ' ', false, json::error_handler_t::replace));
+    put(L"jobs.json", jobs_to_json(out_jobs).dump(2, ' ', false, json::error_handler_t::replace));
+    put(L"history.json", history_to_json(out_history).dump(1, ' ', false, json::error_handler_t::replace));
 
     json mj = json::array();
     for (const auto &m : mounts)
@@ -371,6 +486,85 @@ bool Store::save() const
                        { "auto_mount", m.auto_mount } });
     put(L"mounts.json", mj.dump(2, ' ', false, json::error_handler_t::replace));
     save_error = failed;
+    return failed.empty();
+}
+
+bool Store::save_for_jobs(const std::vector<std::string> &job_ids)
+{
+    auto lock = acquire_named_mutex(store_lock_mutex_name(), 10000);
+    if (!lock) {
+        save_error = "bloqueo de almacén ocupado (save_for_jobs)";
+        return false;
+    }
+    fs::path dir = fs::path(utf8_to_wide(data_dir()));
+
+    Settings disk_settings = settings;
+    json sj;
+    if (read_json_quiet(dir / L"settings.json", sj) && sj.is_object())
+        disk_settings = settings_from_json(sj);
+
+    std::vector<Job> disk_jobs;
+    json dj;
+    if (read_json_quiet(dir / L"jobs.json", dj) && dj.is_array())
+        for (const auto &e : dj)
+            if (e.is_object())
+                disk_jobs.push_back(job_from_json(e));
+
+    std::vector<HistoryEntry> disk_history;
+    if (read_json_quiet(dir / L"history.json", dj))
+        disk_history = parse_history_json(dj);
+
+    for (const auto &id : job_ids) {
+        const Job *local = find_job(id);
+        if (!local)
+            continue;
+        for (auto &djb : disk_jobs)
+            if (djb.id == id) {
+                djb.last_run = local->last_run;
+                djb.last_status = local->last_status;
+                djb.schedule.last_run = local->schedule.last_run;
+            }
+    }
+
+    // Only local history entries that aren't already on disk get merged.
+    std::vector<HistoryEntry> fresh_local;
+    for (const auto &h : history) {
+        const std::string key = history_key(h);
+        bool exists = false;
+        for (const auto &dh : disk_history)
+            if (history_key(dh) == key) {
+                exists = true;
+                break;
+            }
+        if (!exists)
+            fresh_local.push_back(h);
+    }
+    std::vector<HistoryEntry> merged_history = merge_histories(fresh_local, disk_history);
+
+    // Preserve exact mounts array from disk so GUI mount edits are never overwritten.
+    std::string mounts_json_text;
+    {
+        std::string raw;
+        if (read_file(dir / L"mounts.json", raw) && json::accept(raw))
+            mounts_json_text = raw;
+    }
+
+    std::string failed;
+    auto put = [&](const wchar_t *name, const std::string &data) {
+        if (!data.empty() && !write_file_atomic(dir / name, data))
+            failed += (failed.empty() ? "" : ", ") + wide_to_utf8(name);
+    };
+    put(L"settings.json", settings_to_json(disk_settings).dump(2, ' ', false, json::error_handler_t::replace));
+    put(L"jobs.json", jobs_to_json(disk_jobs).dump(2, ' ', false, json::error_handler_t::replace));
+    put(L"history.json", history_to_json(merged_history).dump(1, ' ', false, json::error_handler_t::replace));
+    if (!mounts_json_text.empty())
+        put(L"mounts.json", mounts_json_text);
+
+    save_error = failed;
+    if (failed.empty()) {
+        jobs = disk_jobs;
+        history = merged_history;
+    }
     return failed.empty();
 }
 

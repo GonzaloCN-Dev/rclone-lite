@@ -23,6 +23,12 @@ struct Settings {
     bool auto_tune = true;
     bool update_existing = false;
     bool background_schedules = false;
+    int max_parallel_jobs = 2;               // 1..8 concurrent tasks
+    bool use_rc_daemon = true;               // use managed rclone rcd when compatible; CLI fallback always available
+    bool use_managed_rclone = false;         // opt-in managed rclone.exe downloaded from Ajustes
+    std::string rclone_managed_version = "v1.76.0";
+    std::string rclone_config_path;          // optional alternative rclone.conf (global for the app)
+    std::string rclone_config_pass_enc;      // DPAPI-encrypted RCLONE_CONFIG_PASS for background runs (opt-in)
     std::string bwlimit;
     std::string extra_flags;
 };
@@ -93,6 +99,9 @@ struct Store {
 
     void load();
     bool save() const;
+    // Multi-process safe partial save: reloads from disk under StoreLock and updates only the given job IDs
+    // (status fields + new history entries), never resurrecting deleted jobs or overwriting others' settings.
+    bool save_for_jobs(const std::vector<std::string> &job_ids);
     static std::string data_dir();
 
     Job *find_job(const std::string &id);
