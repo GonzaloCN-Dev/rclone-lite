@@ -223,6 +223,7 @@ int main()
     run_store_mp_tests();
     run_rclone_config_tests();
     run_rc_tests();
+    run_daemon_tests();
 
     std::cout << "All logic tests passed.\n";
     return 0;

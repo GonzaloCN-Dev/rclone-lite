@@ -5,6 +5,7 @@
 #include <map>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 namespace rl {
 
@@ -185,18 +186,38 @@ ProcessResult run_process(const std::string &exe, const std::vector<std::string>
     if (custom_env)
         env_block = build_environment_block(options.env_overrides);
 
-    STARTUPINFOW si {};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    si.hStdInput = nul_in;
-    si.hStdOutput = out_w;
-    si.hStdError = err_w;
+    STARTUPINFOEXW siex {};
+    siex.StartupInfo.cb = sizeof(STARTUPINFOEXW);
+    siex.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    siex.StartupInfo.wShowWindow = SW_HIDE;
+    siex.StartupInfo.hStdInput = nul_in ? nul_in : INVALID_HANDLE_VALUE;
+    siex.StartupInfo.hStdOutput = out_w;
+    siex.StartupInfo.hStdError = err_w;
+
+    // Restrict inherited handles to ONLY stdio handles: without PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    // bInheritHandles=TRUE leaks caller pipe handles (e.g. PowerShell pipes) into long-lived children,
+    // keeping host shells blocked on EOF long after our wrapper exits.
+    SIZE_T attr_size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+    std::vector<char> attr_buf(attr_size ? attr_size : 64);
+    siex.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+    BOOL attrs_ok = InitializeProcThreadAttributeList(siex.lpAttributeList, 1, 0, &attr_size);
+    HANDLE inherit_list[3] = { out_w, err_w, nul_in };
+    DWORD inherit_count = 0;
+    for (HANDLE h : inherit_list)
+        if (h && h != INVALID_HANDLE_VALUE)
+            inherit_list[inherit_count++] = h;
+    if (attrs_ok)
+        attrs_ok = UpdateProcThreadAttribute(siex.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                             inherit_list, inherit_count * sizeof(HANDLE), nullptr, nullptr);
 
     PROCESS_INFORMATION pi {};
-    DWORD flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
-    BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE,
-                             flags, custom_env ? env_block.data() : nullptr, nullptr, &si, &pi);
+    DWORD flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
+    BOOL ok = attrs_ok && CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE,
+                                         flags, custom_env ? env_block.data() : nullptr, nullptr,
+                                         &siex.StartupInfo, &pi);
+    if (siex.lpAttributeList)
+        DeleteProcThreadAttributeList(siex.lpAttributeList);
     CloseHandle(out_w);
     CloseHandle(err_w);
     if (nul_in && nul_in != INVALID_HANDLE_VALUE)

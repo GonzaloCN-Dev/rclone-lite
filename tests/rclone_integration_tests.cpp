@@ -34,6 +34,8 @@ void write_text(const fs::path &path, const std::string &text)
 
 } // namespace
 
+void run_rc_live_tests(const std::string &rclone_exe);
+
 int main()
 {
     const char *exe = std::getenv("RCLONE_EXE");
@@ -278,6 +280,7 @@ int main()
     require(preview.kept == 2 && preview.excluded == 3, "filter preview counts kept and excluded files");
     fs::remove_all(root, ec);
     fs::remove_all(data, ec);
+    run_rc_live_tests(exe);
     std::cout << "Real-rclone integration tests passed.\n";
     return 0;
 }
