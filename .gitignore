@@ -19,3 +19,5 @@ CMakeUserPresets.json
 *.tmp
 Thumbs.db
 Desktop.ini
+
+.superpowers/

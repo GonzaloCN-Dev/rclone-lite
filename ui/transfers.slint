@@ -1,7 +1,7 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Backend } from "backend.slint";
-import { Icon, IconBtn, Btn, ProgressBar, Sep, EmptyState, Badge } from "widgets.slint";
+import { Icon, IconBtn, Btn, TextField, ProgressBar, Sep, EmptyState, Badge } from "widgets.slint";
 
 component Tab inherits Rectangle {
     in property <string> text;
@@ -135,7 +135,31 @@ export component TransferPanel inherits Rectangle {
                     active: Backend.bottom-tab == 2;
                     clicked => { Backend.bottom-tab = 2; Backend.bottom-open = true; }
                 }
-                Rectangle { horizontal-stretch: 1; }
+Rectangle { horizontal-stretch: 1; }
+                if Backend.bottom-tab == 0: Text {
+                    text: "Límite en vivo:";
+                    font-size: 11px;
+                    color: Theme.text-faint;
+                    vertical-alignment: center;
+                }
+                if Backend.bottom-tab == 0: Rectangle {
+                    width: 86px;
+                    height: 26px;
+                    TextField {
+                        width: parent.width;
+                        height: parent.height;
+                        value: Backend.rc-bwlimit-input;
+                        placeholder: "2M / vacío";
+                        edited(v) => { Backend.rc-bwlimit-input = v; }
+                    }
+                }
+                if Backend.bottom-tab == 0: Btn {
+                    height: 28px;
+                    compact: true;
+                    text: "Aplicar";
+                    kind: "ghost";
+                    clicked => { Backend.apply-rc-bwlimit(); }
+                }
                 if Backend.total-speed != "": Text {
                     text: Backend.total-speed;
                     font-size: 12px;
@@ -144,6 +168,14 @@ export component TransferPanel inherits Rectangle {
                     vertical-alignment: center;
                 }
                 Rectangle { width: 8px; }
+                if Backend.bottom-tab == 0 && Backend.active-transfers.length > 0: Btn {
+                    y: 4px;
+                    height: 28px;
+                    compact: true;
+                    text: Backend.queue-paused ? "Reanudar cola" : "Pausar cola";
+                    kind: "ghost";
+                    clicked => { Backend.toggle-queue-pause(); }
+                }
                 if Backend.bottom-tab == 0 && Backend.active-transfers.length > 0: Btn {
                     y: 4px;
                     height: 28px;
@@ -226,7 +258,7 @@ export component TransferPanel inherits Rectangle {
                             }
                             ProgressBar {
                                 value: t.progress;
-                                tone: t.state == "error" ? Theme.danger : Theme.accent;
+                                tone: t.state == "error" ? Theme.danger : t.state == "queued" ? Theme.border : Theme.accent;
                             }
                             Text {
                                 text: t.detail;

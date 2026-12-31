@@ -1,4 +1,5 @@
 #include "rclone.h"
+#include "slots.h"
 #include "scheduler.h"
 #include "store.h"
 
@@ -33,6 +34,8 @@ void write_text(const fs::path &path, const std::string &text)
 
 } // namespace
 
+void run_rc_live_tests(const std::string &rclone_exe);
+
 int main()
 {
     const char *exe = std::getenv("RCLONE_EXE");
@@ -66,27 +69,41 @@ int main()
     const std::string copied = (root / L"copied").string();
     const std::string moved = (root / L"moved").string();
 
-    HANDLE held_transfer = CreateMutexW(nullptr, TRUE, L"Local\\RcloneLiteTransferInProgress");
-    require(held_transfer != nullptr, "test can hold the global transfer lock");
-    bool probe_busy = false;
-    std::thread probe_thread([&] { probe_busy = rl::transfer_lock_busy(); });
-    probe_thread.join();
-    require(probe_busy, "the probe sees a transfer lock held by another owner");
-    rl::OpResult blocked;
-    std::thread blocked_thread([&] {
-        rl::TransferOptions blocked_options;
-        rl::ProcessHandle blocked_handle;
-        blocked = rclone.transfer(source, copied, blocked_options, {}, {}, &blocked_handle);
+    std::atomic<bool> release_holder{ false };
+    std::thread slot_holder([&] {
+        auto lease = rl::acquire_transfer_slot(2, 1000, nullptr);
+        require(lease.has_value(), "slot holder acquires a transfer slot");
+        while (!release_holder.load())
+            Sleep(10);
     });
-    blocked_thread.join();
-    require(!blocked.ok && blocked.message.find("transferencia de Rclone Lite") != std::string::npos,
-            "second transfer is rejected while another Rclone Lite transfer owns the lock");
-    ReleaseMutex(held_transfer);
-    CloseHandle(held_transfer);
-    bool probe_free = false;
-    std::thread free_thread([&] { probe_free = !rl::transfer_lock_busy(); });
-    free_thread.join();
-    require(probe_free, "the probe sees the lock free after release");
+    while (!rl::transfer_lock_busy())
+        Sleep(10);
+    std::atomic<bool> second_slot_with_cap1{ true };
+    std::thread probe_cap1([&] {
+        auto lease = rl::acquire_transfer_slot(1, 150, nullptr);
+        second_slot_with_cap1 = lease.has_value();
+    });
+    probe_cap1.join();
+    require(!second_slot_with_cap1.load(), "no free slot is found when max_parallel=1 and Slot1 is held");
+    release_holder = true;
+    slot_holder.join();
+    require(!rl::transfer_lock_busy(), "transfer slot probe reports free after release");
+
+    // Two CLI transfers with separate slots run concurrently (no internal global mutex serializes them).
+    {
+        auto lease_a = rl::acquire_transfer_slot(2, 1000, nullptr);
+        auto lease_b = rl::acquire_transfer_slot(2, 1000, nullptr);
+        require(lease_a.has_value() && lease_b.has_value(), "two distinct transfer slots are simultaneously available");
+        rl::TransferOptions par_opt;
+        rl::ProcessHandle h1, h2;
+        rl::OpResult r1, r2;
+        std::thread ta([&] { r1 = rclone.transfer(source, (root / L"par1").string(), par_opt, {}, {}, &h1); });
+        std::thread tb([&] { r2 = rclone.transfer(source, (root / L"par2").string(), par_opt, {}, {}, &h2); });
+        ta.join();
+        tb.join();
+        require(r1.ok && r2.ok && fs::exists(root / L"par1" / L"keep.txt") && fs::exists(root / L"par2" / L"keep.txt"),
+                "parallel CLI transfers holding distinct slots both complete successfully");
+    }
 
     rl::set_update_marker(true);
     require(rl::update_marker_active(rl::now_unix()), "update marker is active right after being set");
@@ -96,20 +113,6 @@ int main()
     require(rl::run_scheduled_jobs_headless() == 0, "headless run is skipped while an update marker exists");
     rl::set_update_marker(false);
     require(!rl::update_marker_active(rl::now_unix()), "update marker is cleared");
-
-    HANDLE queued_lock = CreateMutexW(nullptr, TRUE, L"Local\\RcloneLiteTransferInProgress");
-    require(queued_lock != nullptr, "test can hold the lock for the queue check");
-    std::thread releaser([&] {
-        Sleep(1200);
-        ReleaseMutex(queued_lock);
-    });
-    rl::TransferOptions queued_options;
-    queued_options.lock_wait_seconds = 10;
-    rl::ProcessHandle queued_handle;
-    auto queued = rclone.transfer(source, (root / L"queued").string(), queued_options, {}, {}, &queued_handle);
-    releaser.join();
-    CloseHandle(queued_lock);
-    require(queued.ok && fs::exists(root / L"queued" / L"keep.txt"), "a queued transfer waits for the lock and then runs");
 
     rl::TransferOptions copy_options;
     rl::ProcessHandle copy_handle;
@@ -277,6 +280,62 @@ int main()
     require(preview.kept == 2 && preview.excluded == 3, "filter preview counts kept and excluded files");
     fs::remove_all(root, ec);
     fs::remove_all(data, ec);
+    // Scheduled job must not claim its occurrence while all transfer slots are busy.
+    {
+        rl::Store sched_store;
+        rl::Job sj;
+        sj.id = "sched-slot-test";
+        sj.name = "Scheduled slot test";
+        const fs::path sched_src = root / L"sched_src";
+        fs::create_directories(sched_src, ec);
+        write_text(sched_src / L"sched_file.txt", "dato programado");
+        sj.source = sched_src.string();
+        const std::string sched_dst = (root / L"sched_dst").string();
+        sj.destinations = { sched_dst };
+        sj.schedule.enabled = true;
+        sj.schedule.kind = "interval";
+        sj.schedule.interval_minutes = 60;
+        sj.schedule.last_run = rl::now_unix() - 7200;
+        sj.last_run = sj.schedule.last_run;
+        sched_store.jobs.push_back(sj);
+        sched_store.settings.max_parallel_jobs = 1;
+        require(sched_store.save(), "seed scheduled job store");
+
+        std::atomic<bool> release_slot{ false }, has_slot{ false };
+        std::thread holder([&] {
+            auto l = rl::acquire_named_mutex(L"Local\\RcloneLiteSlot1", 1000);
+            has_slot = l.has_value();
+            while (!release_slot.load())
+                Sleep(10);
+        });
+        const auto t_wait = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!has_slot.load() && std::chrono::steady_clock::now() < t_wait)
+            Sleep(10);
+        require(has_slot.load(), "holder thread acquired Slot1");
+
+        rl::run_due_jobs(sched_store, rclone, rl::now_unix(), nullptr, 250);
+        release_slot = true;
+        holder.join();
+
+        rl::Store disk_check;
+        disk_check.load();
+        bool unchanged = false;
+        for (const auto &j : disk_check.jobs)
+            if (j.id == "sched-slot-test")
+                unchanged = (j.schedule.last_run == sj.schedule.last_run && j.last_run == sj.last_run);
+        require(unchanged && !fs::exists(sched_dst),
+                "busy transfer slots do not consume scheduled occurrence's last_run");
+
+        // Once slot is free, the same still-due schedule runs and persists its last_run.
+        rl::Store run_store;
+        run_store.load();
+        run_store.settings.max_parallel_jobs = 1;
+        require(rl::run_due_jobs(run_store, rclone, rl::now_unix(), nullptr, 5000) == 0,
+                "due job executes once slot becomes available");
+        require(fs::exists(fs::path(sched_dst) / L"sched_file.txt"), "scheduled job copied files after slot freed");
+    }
+
+    run_rc_live_tests(exe);
     std::cout << "Real-rclone integration tests passed.\n";
     return 0;
 }

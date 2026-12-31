@@ -13,6 +13,7 @@
 
 #include <nlohmann/json.hpp>
 #include "jsonutil.h"
+#include "slots.h"
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
@@ -134,7 +135,7 @@ OpResult Rclone::delete_listed(const std::string &root,
     std::string list = write_temp_lines(rel_paths);
     if (list.empty())
         return { false, "No se pudo crear la lista temporal." };
-    auto r = run_process(exe_, { "delete", root, "--files-from-raw=" + list });
+    auto r = run_cli({ "delete", root, "--files-from-raw=" + list });
     remove_temp_file(list);
     return { r.exit_code == 0, r.exit_code == 0 ? "" : error_text(r) };
 }
@@ -399,7 +400,7 @@ std::string Rclone::version() const
 {
     if (exe_.empty())
         return {};
-    auto r = run_process(exe_, { "version" });
+    auto r = run_cli({ "version" });
     std::istringstream is(r.out);
     std::string line;
     std::getline(is, line);
@@ -429,7 +430,7 @@ std::vector<RemoteInfo> Rclone::list_remotes() const
     std::vector<RemoteInfo> out;
     if (exe_.empty())
         return out;
-    auto r = run_process(exe_, { "config", "dump" });
+    auto r = run_cli({ "config", "dump" });
     if (r.exit_code != 0)
         return out;
     auto j = json::parse(r.out, nullptr, false);
@@ -450,7 +451,7 @@ std::vector<RemoteInfo> Rclone::list_remotes() const
 std::map<std::string, std::string> Rclone::remote_options(const std::string &name) const
 {
     std::map<std::string, std::string> out;
-    auto r = run_process(exe_, { "config", "dump" });
+    auto r = run_cli({ "config", "dump" });
     auto j = json::parse(r.out, nullptr, false);
     if (!j.is_object() || !j.contains(name) || !j[name].is_object())
         return out;
@@ -467,7 +468,7 @@ OpResult Rclone::create_remote(const std::string &name, const std::string &type,
     for (const auto &[k, v] : params)
         if (!v.empty())
             args.push_back(k + "=" + v);
-    auto r = run_process(exe_, args, {}, {}, handle);
+    auto r = run_cli(args, {}, {}, handle);
     if (r.exit_code == 0)
         return { true, {} };
     return { false, error_text(r) };
@@ -479,26 +480,26 @@ OpResult Rclone::update_remote(const std::string &name,
     std::vector<std::string> args { "config", "update", name, "--non-interactive" };
     for (const auto &[k, v] : params)
         args.push_back(k + "=" + v);
-    auto r = run_process(exe_, args);
+    auto r = run_cli(args);
     return { r.exit_code == 0, r.exit_code == 0 ? "" : error_text(r) };
 }
 
 OpResult Rclone::delete_remote(const std::string &name) const
 {
-    auto r = run_process(exe_, { "config", "delete", name });
+    auto r = run_cli({ "config", "delete", name });
     return { r.exit_code == 0, r.exit_code == 0 ? "" : error_text(r) };
 }
 
 OpResult Rclone::reconnect_remote(const std::string &name, ProcessHandle *handle) const
 {
-    auto r = run_process(exe_, { "config", "reconnect", name + ":", "--auto-confirm" }, {}, {},
+    auto r = run_cli({ "config", "reconnect", name + ":", "--auto-confirm" }, {}, {},
                          handle);
     return { r.exit_code == 0, r.exit_code == 0 ? "" : error_text(r) };
 }
 
 std::optional<std::vector<Entry>> Rclone::list(const std::string &spec, std::string *error) const
 {
-    auto r = run_process(exe_, { "lsjson", "--no-mimetype", spec });
+    auto r = run_cli({ "lsjson", "--no-mimetype", spec });
     auto j = json::parse(r.out, nullptr, false);
     // rclone may exit non-zero on a few unreadable entries yet still list the rest.
     if (!j.is_array() || (r.exit_code != 0 && j.empty())) {
@@ -523,38 +524,38 @@ std::optional<std::vector<Entry>> Rclone::list(const std::string &spec, std::str
 
 OpResult Rclone::mkdir(const std::string &spec) const
 {
-    auto r = run_process(exe_, { "mkdir", spec });
+    auto r = run_cli({ "mkdir", spec });
     return { r.exit_code == 0, r.exit_code == 0 ? "" : error_text(r) };
 }
 
 OpResult Rclone::delete_file(const std::string &spec) const
 {
-    auto r = run_process(exe_, { "deletefile", spec });
+    auto r = run_cli({ "deletefile", spec });
     return { r.exit_code == 0, r.exit_code == 0 ? "" : error_text(r) };
 }
 
 OpResult Rclone::purge(const std::string &spec) const
 {
-    auto r = run_process(exe_, { "purge", spec });
+    auto r = run_cli({ "purge", spec });
     return { r.exit_code == 0, r.exit_code == 0 ? "" : error_text(r) };
 }
 
 OpResult Rclone::rename(const std::string &from, const std::string &to, bool is_dir) const
 {
     (void)is_dir;
-    auto r = run_process(exe_, { "moveto", from, to });
+    auto r = run_cli({ "moveto", from, to });
     return { r.exit_code == 0, r.exit_code == 0 ? "" : error_text(r) };
 }
 
 std::string Rclone::link(const std::string &spec) const
 {
-    auto r = run_process(exe_, { "link", spec });
+    auto r = run_cli({ "link", spec });
     return r.exit_code == 0 ? trim(r.out) : std::string();
 }
 
 std::optional<Rclone::About> Rclone::about(const std::string &spec) const
 {
-    auto r = run_process(exe_, { "about", spec, "--json" });
+    auto r = run_cli({ "about", spec, "--json" });
     if (r.exit_code != 0)
         return std::nullopt;
     auto j = json::parse(r.out, nullptr, false);
@@ -604,15 +605,7 @@ const char *transfer_busy_message()
 
 bool transfer_lock_busy()
 {
-    HANDLE m = CreateMutexW(nullptr, FALSE, L"Local\\RcloneLiteTransferInProgress");
-    if (!m)
-        return false;
-    const DWORD r = WaitForSingleObject(m, 0);
-    const bool busy = r == WAIT_TIMEOUT;
-    if (r == WAIT_OBJECT_0 || r == WAIT_ABANDONED)
-        ReleaseMutex(m);
-    CloseHandle(m);
-    return busy;
+    return any_transfer_slot_busy();
 }
 
 void PlanCollector::add(PlanItem item)
@@ -671,34 +664,12 @@ OpResult run_transfer(const Rclone &rc, std::vector<std::string> args, const Tra
 {
     if (args.size() >= 3 && (!valid_path_spec(args[1]) || !valid_path_spec(args[2])))
         return { false, "El origen o el destino no es una ruta válida." };
-    HANDLE transfer_mutex = CreateMutexW(nullptr, FALSE, L"Local\\RcloneLiteTransferInProgress");
-    if (!transfer_mutex)
-        return { false, "No se pudo preparar la protección contra transferencias simultáneas." };
-    DWORD locked = WaitForSingleObject(transfer_mutex, 0);
-    for (int waited_ms = 0; locked == WAIT_TIMEOUT && waited_ms < opt.lock_wait_seconds * 1000; waited_ms += 500) {
-        if (handle && handle->killed())
-            break;
-        locked = WaitForSingleObject(transfer_mutex, 500);
-    }
-    if (locked != WAIT_OBJECT_0 && locked != WAIT_ABANDONED) {
-        CloseHandle(transfer_mutex);
-        if (handle && handle->killed())
-            return { false, "Cancelado por el usuario." };
-        return { false, transfer_busy_message() };
-    }
-    struct TransferLock {
-        HANDLE handle;
-        ~TransferLock()
-        {
-            ReleaseMutex(handle);
-            CloseHandle(handle);
-        }
-    } lock { transfer_mutex };
+    // Cross-task serialization is owned by the caller via NamedMutexLock slots (Local\RcloneLiteSlot1..16),
+    // allowing concurrent CLI processes from the same app. No process-global mutex is held here.
     std::string filter_file;
     for (auto &f : rc.common_flags(opt, &filter_file))
         args.push_back(std::move(f));
-    if (rc.auto_tune() && args.size() >= 3 && (rc.is_drive_spec(args[1]) || rc.is_drive_spec(args[2]))
-        && opt.extra_flags.find("--drive-pacer") == std::string::npos) {
+    if (args.size() >= 3 && rc.will_auto_tune(args[1], args[2], opt)) {
         // Drive's default pacer (100ms) caps small-file uploads at well under 1 file/s, and
         // 4 transfers can't hide the per-file latency. Measured: ~0.6 -> ~3 files/s.
         args.push_back("--drive-pacer-min-sleep=2ms");
@@ -785,7 +756,7 @@ OpResult run_transfer(const Rclone &rc, std::vector<std::string> args, const Tra
             on_log(level, msg);
     };
 
-    auto r = run_process(rc.executable(), args, {}, on_line, handle);
+    auto r = rc.run_cli(args, {}, on_line, handle);
     if (!filter_file.empty()) {
         std::error_code ec;
         fs::remove(fs::path(utf8_to_wide(filter_file)), ec);
@@ -817,6 +788,28 @@ OpResult run_transfer(const Rclone &rc, std::vector<std::string> args, const Tra
 }
 
 } // namespace
+
+bool Rclone::will_auto_tune(const std::string &src, const std::string &dst, const TransferOptions &opt) const
+{
+    return auto_tune_.load() && (is_drive_spec(src) || is_drive_spec(dst)) &&
+           opt.extra_flags.find("--drive-pacer") == std::string::npos;
+}
+
+ProcessResult Rclone::run_cli(std::vector<std::string> args, const LineCallback &on_stdout,
+                              const LineCallback &on_stderr, ProcessHandle *handle) const
+{
+    RunProcessOptions opts;
+    {
+        std::lock_guard<std::mutex> lk(cfg_mu_);
+        if (!config_path_.empty())
+            args.push_back("--config=" + config_path_);
+        if (!config_pass_.empty())
+            opts.env_overrides.push_back({ L"RCLONE_CONFIG_PASS", utf8_to_wide(config_pass_) });
+    }
+    if (test_runner_)
+        return test_runner_(exe_, args, on_stdout, on_stderr, handle, opts);
+    return run_process(exe_, args, on_stdout, on_stderr, handle, opts);
+}
 
 OpResult Rclone::transfer(const std::string &src, const std::string &dst,
                           const TransferOptions &opt,
@@ -902,7 +895,7 @@ OpResult Rclone::compare(const std::string &left, const std::string &right,
             c = '+';
         out.push_back({ c, line.substr(2) });
     };
-    auto r = run_process(exe_, args, on_line, {}, handle);
+    auto r = run_cli(args, on_line, {}, handle);
     if (!filter_file.empty()) {
         std::error_code ec;
         fs::remove(fs::path(utf8_to_wide(filter_file)), ec);
@@ -932,7 +925,7 @@ OpResult Rclone::filter_preview(const std::string &root, const std::string &filt
         if (!filter_file.empty())
             args.push_back("--filter-from=" + filter_file);
         bool over = false;
-        auto r = run_process(exe_, args, [&](const std::string &line) {
+        auto r = run_cli(args, [&](const std::string &line) {
             if (line.empty())
                 return;
             if (into.size() >= kMax) {
@@ -983,7 +976,7 @@ ProcessResult Rclone::mount(const std::string &spec, const std::string &mountpoi
         args.push_back("--read-only");
     if (!volname.empty())
         args.push_back("--volname=" + volname);
-    return run_process(exe_, args, {}, on_log, handle);
+    return run_cli(args, {}, on_log, handle);
 }
 
 std::string format_size(int64_t bytes)

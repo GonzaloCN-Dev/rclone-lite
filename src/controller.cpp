@@ -1,6 +1,13 @@
 #include "app.h"
 #include "close_policy.h"
+#include "daemon.h"
 #include "diagnostics.h"
+#include "config_crypto.h"
+#include "queue.h"
+#include "rc.h"
+#include "rclone_manager.h"
+#include "secrets.h"
+#include "slots.h"
 
 #include <windows.h>
 
@@ -149,6 +156,7 @@ struct Task {
     bool auth_noted = false;
     int64_t bytes = 0, total = 0, files = 0;
     bool queued = false;
+    std::vector<std::string> conflict_keys;
     std::vector<Step> saved_steps; // without temp files; used to restore the queue after a restart
     std::function<void()> retry;
     std::shared_ptr<PlanCollector> plan;
@@ -267,6 +275,9 @@ private:
     void apply_remotes(std::vector<RemoteInfo> list);
     void refresh_rclone_state();
     std::string effective_exe_path() const;
+    void refresh_config_crypto_status();
+    void refresh_managed_rclone_status();
+    void run_config_crypto_flow(bool encrypt);
 
     // ---- explorer
     int remote_index_of(const std::string &remote) const;
@@ -296,7 +307,8 @@ private:
     void save_queue() const;
     void restore_queue();
     size_t update_blockers() const;
-    void start_next_task();
+    void pump_queue();
+    void apply_rc_config_settings();
     void cancel_task(const std::shared_ptr<Task> &t);
     void cancel_all_tasks();
     void show_plan(const PlanCollector &plan, bool dry_sync_confirm, const std::string &job_name,
@@ -377,8 +389,16 @@ private:
     std::shared_ptr<slint::VectorModel<TransferRow>> active_model_ = std::make_shared<slint::VectorModel<TransferRow>>();
     std::shared_ptr<slint::VectorModel<TransferRow>> done_model_ = std::make_shared<slint::VectorModel<TransferRow>>();
     std::shared_ptr<slint::VectorModel<LogRow>> log_model_ = std::make_shared<slint::VectorModel<LogRow>>();
-    std::deque<PendingTask> pending_;
-    bool task_running_ = false;
+    std::vector<PendingTask> pending_;
+    QueueScheduler queue_sched_;
+    int running_tasks_ = 0;
+    bool queue_paused_ = false;
+    RcdDaemon daemon_;
+    std::string session_config_pass_;
+    bool managed_dl_busy_ = false;
+    std::string daemon_signature_;
+    bool daemon_signature_valid_ = false;
+    bool pending_daemon_apply_ = false;
     std::map<std::string, std::function<void()>> retry_actions_;
     std::shared_ptr<PlanCollector> last_plan_;
     std::shared_ptr<slint::VectorModel<PlanRow>> plan_rows_ = std::make_shared<slint::VectorModel<PlanRow>>();
@@ -471,8 +491,9 @@ void Controller::ask(const std::string &title, const std::string &text, const st
     B().set_dialog(S("input"));
 }
 
-void Controller::add_log(const std::string &level, const std::string &msg)
+void Controller::add_log(const std::string &level, const std::string &msg_raw)
 {
+    const std::string msg = redact_secrets(msg_raw);
     std::string lv = level == "error" ? "ERROR" : level == "warning" ? "WARN" : level == "debug" ? "DEBUG" : "INFO";
     if (lv == "DEBUG")
         return;
@@ -567,12 +588,182 @@ void Controller::reauth_remote_named(const std::string &name)
 
 std::string Controller::effective_exe_path() const
 {
-    return store_.settings.rclone_path.empty() ? Rclone::auto_detect() : store_.settings.rclone_path;
+    return rclone_path_for_settings(store_.settings);
+}
+
+void Controller::refresh_managed_rclone_status()
+{
+    const std::string managed = managed_rclone_exe_for(store_.settings.rclone_managed_version);
+    std::error_code ec;
+    const bool installed = std::filesystem::exists(std::filesystem::path(utf8_to_wide(managed)), ec);
+    std::string text = installed
+        ? "rclone gestionado instalado y verificado en: " + managed
+        : "Copia gestionada aún no descargada (versión fija de pruebas: " + store_.settings.rclone_managed_version + ").";
+    text += "\nMotor activo ahora: " + (rc_.executable().empty() ? std::string("ninguno") : rc_.executable());
+    B().set_managed_rclone_status(S(text));
+}
+
+void Controller::refresh_config_crypto_status()
+{
+    std::string base = store_.settings.rclone_config_path.empty()
+        ? "Archivo activo: configuración estándar de rclone."
+        : "Archivo activo: " + store_.settings.rclone_config_path;
+    B().set_config_crypto_status(S(base + "\nComprobando estado de cifrado…"));
+    const std::string exe = rc_.executable();
+    const std::string cfg = store_.settings.rclone_config_path;
+    const bool unlocked = !session_config_pass_.empty();
+    if (exe.empty()) {
+        B().set_config_crypto_status(S(base + "\nEstado: rclone no disponible."));
+        return;
+    }
+    spawn([this, exe, cfg, base, unlocked] {
+        std::vector<std::string> args = { "config", "encryption", "check" };
+        if (!cfg.empty())
+            args.push_back("--config=" + cfg);
+        RunProcessOptions opts;
+        opts.timeout_ms = 15000;
+        opts.env_overrides.push_back({ L"RCLONE_CONFIG_PASS", L"" });
+        auto r = run_process(exe, args, {}, {}, nullptr, opts);
+        std::string state = r.exit_code == 2 ? "sin cifrar" : "cifrado";
+        if (r.exit_code != 2)
+            state += unlocked ? " (desbloqueado en esta sesión)" : " (bloqueado: pulsa «Desbloquear en sesión» si tus tareas no lo abren)";
+        post([this, base, state] { B().set_config_crypto_status(S(base + "\nEstado: " + state + ".")); });
+    });
+}
+
+void Controller::run_config_crypto_flow(bool encrypt)
+{
+    if (update_blockers() > 0) {
+        toast("Espera a que terminen las transferencias activas antes de cifrar o descifrar la configuración.", true);
+        return;
+    }
+    const std::string exe = rc_.executable();
+    const std::string cfg = store_.settings.rclone_config_path;
+    const std::string shown_target = cfg.empty() ? "configuración por defecto de rclone" : cfg;
+
+    auto exec_op = [this, shown_target](const std::string &mode, const std::string &old_pass, const std::string &new_pass) {
+        toast("Aplicando cambios de cifrado en la configuración…");
+        const bool remember = B().get_set_remember_config_pass();
+        spawn([this, mode, old_pass, new_pass, remember] {
+            const std::string exe = rc_.executable();
+            const std::string cfg = rc_.config_path();
+            OpResult r = run_config_encryption(exe, cfg, mode, old_pass, new_pass, current_executable_path());
+            post([this, r, mode, new_pass, remember] {
+                if (!r.ok) {
+                    toast(r.message, true);
+                    return;
+                }
+                session_config_pass_ = (mode == "set") ? new_pass : std::string();
+                store_.settings.rclone_config_pass_enc =
+                    (remember && !session_config_pass_.empty()) ? dpapi_protect(session_config_pass_) : std::string();
+                persist();
+                apply_rc_config_settings();
+                load_remotes_async();
+                refresh_config_crypto_status();
+                toast(mode == "set" ? "Configuración cifrada y verificada con la nueva contraseña."
+                                    : "Cifrado eliminado de la configuración.");
+            });
+        });
+    };
+
+    spawn([this, encrypt, exe, cfg, shown_target, exec_op] {
+        std::vector<std::string> args = { "config", "encryption", "check" };
+        if (!cfg.empty())
+            args.push_back("--config=" + cfg);
+        RunProcessOptions opts;
+        opts.timeout_ms = 15000;
+        opts.env_overrides.push_back({ L"RCLONE_CONFIG_PASS", L"" });
+        auto r = run_process(exe, args, {}, {}, nullptr, opts);
+        const bool already = r.exit_code != 2;
+
+        post([this, encrypt, already, shown_target, exec_op] {
+            if (!encrypt && !already) {
+                toast("El archivo de configuración activo no está cifrado.");
+                return;
+            }
+            auto ask_new_and_run = [this, already, exec_op](const std::string &old_pass) {
+                if (!already) {
+                    ask("Cifrar archivo de configuración",
+                        "Se cifrará la configuración indicada. Sin la contraseña no podrás abrirla ni usarla en trabajos. Guárdala en un lugar seguro.",
+                        "Contraseña nueva", "", "Cifrar",
+                        [old_pass, exec_op](const std::string &np) {
+                            if (np.empty())
+                                return;
+                            exec_op("set", old_pass, np);
+                        });
+                } else {
+                    ask("Cambiar contraseña del archivo de configuración",
+                        "Introduce la NUEVA contraseña con la que quedará cifrada la configuración.",
+                        "Nueva contraseña", "", "Cambiar contraseña",
+                        [old_pass, exec_op](const std::string &np) {
+                            if (!np.empty())
+                                exec_op("set", old_pass, np);
+                        });
+                }
+            };
+
+            if (!encrypt) {
+                const std::string known_pass = session_config_pass_;
+                if (!known_pass.empty()) {
+                    confirm("Quitar cifrado", "Se quitará la contraseña del archivo de configuración activo (" +
+                            shown_target + "). ¿Continuar?", "Quitar cifrado", true,
+                            [known_pass, exec_op] { exec_op("remove", known_pass, ""); });
+                } else {
+                    ask("Quitar cifrado", "Introduce la contraseña actual del archivo de configuración.",
+                        "Contraseña actual", "", "Quitar cifrado",
+                        [exec_op](const std::string &op) { if (!op.empty()) exec_op("remove", op, ""); });
+                }
+                return;
+            }
+
+            if (already && session_config_pass_.empty()) {
+                ask("Contraseña actual del .conf", "La configuración está cifrada. Introduce su contraseña actual antes de cambiarla.",
+                    "Contraseña actual", "", "Continuar",
+                    [ask_new_and_run](const std::string &op) { if (!op.empty()) ask_new_and_run(op); });
+            } else {
+                ask_new_and_run(session_config_pass_);
+            }
+        });
+    });
+}
+
+void Controller::apply_rc_config_settings()
+{
+    rc_.set_config_path(store_.settings.rclone_config_path);
+    std::string pass = session_config_pass_;
+    if (pass.empty() && !store_.settings.rclone_config_pass_enc.empty()) {
+        if (auto p = dpapi_unprotect(store_.settings.rclone_config_pass_enc))
+            pass = *p;
+    }
+    rc_.set_config_pass(pass);
+
+    const bool want_daemon = store_.settings.use_rc_daemon && rc_.available();
+    const std::string sig = (want_daemon ? "1\n" : "0\n") + rc_.executable() + "\n" +
+                            store_.settings.rclone_config_path + "\n" + pass;
+
+    // Never restart the daemon merely because unrelated settings (theme, parallelism...) were saved.
+    if (daemon_signature_valid_ && daemon_signature_ == sig && daemon_.state() != DaemonState::stopped)
+        return; // already running with identical config (or intentionally failed -> keep CLI fallback)
+
+    // Never kill a daemon that is still serving active tasks: defer until the queue drains.
+    if (!tasks_.empty() && (daemon_.state() != DaemonState::stopped || want_daemon)) {
+        pending_daemon_apply_ = true;
+        return;
+    }
+
+    pending_daemon_apply_ = false;
+    daemon_signature_ = sig;
+    daemon_signature_valid_ = true;
+    if (want_daemon)
+        daemon_.start(rc_.executable(), store_.settings.rclone_config_path, pass);
+    else
+        daemon_.stop();
 }
 
 void Controller::refresh_rclone_state()
 {
     rc_.set_executable(effective_exe_path());
+    apply_rc_config_settings();
     B().set_rclone_ok(rc_.available());
     B().set_winfsp_ok(plat::winfsp_installed());
     if (!rc_.available()) {
@@ -1366,31 +1557,69 @@ void Controller::start_task(std::shared_ptr<Task> t, std::vector<Step> steps,
         for (auto &s : t->saved_steps)
             s.temp_file.clear();
     }
-    t->queued = task_running_;
+    t->queued = true;
+    t->conflict_keys.clear();
+    for (const auto &s : steps) {
+        t->conflict_keys.push_back(QueueScheduler::conflict_key_for(s.dst));
+        if (s.mode == "move")
+            t->conflict_keys.push_back(QueueScheduler::conflict_key_for(s.src));
+    }
+    t->detail = "En cola…";
     tasks_.push_back(t);
+    pending_.push_back({ t, std::move(steps), std::move(on_done) });
     save_queue();
-    if (t->queued)
-        t->detail = "En cola: empezará cuando termine la transferencia actual";
     refresh_active();
     B().set_bottom_tab(0);
     B().set_bottom_open(true);
-    add_log("info", (t->queued ? "En cola: " : "") + t->title + "  (" + t->route + ")");
-
-    PendingTask p { t, std::move(steps), std::move(on_done) };
-    if (task_running_) {
-        pending_.push_back(std::move(p));
-        return;
-    }
-    launch_task(std::move(p));
+    add_log("info", "Encolado: " + t->title + "  (" + t->route + ")");
+    pump_queue();
 }
 
-void Controller::start_next_task()
+void Controller::pump_queue()
 {
-    if (task_running_ || pending_.empty())
-        return;
-    PendingTask p = std::move(pending_.front());
-    pending_.pop_front();
-    launch_task(std::move(p));
+    // Apply deferred daemon configuration changes before launching new tasks once the current ones finish.
+    if (pending_daemon_apply_) {
+        if (tasks_.empty()) {
+            pending_daemon_apply_ = false;
+            apply_rc_config_settings();
+        } else {
+            for (auto &t : tasks_)
+                if (t->queued)
+                    t->detail = "Esperando a aplicar ajustes del motor…";
+            refresh_active();
+            return;
+        }
+    }
+
+    std::vector<RunningEntry> running;
+    for (const auto &t : tasks_)
+        if (!t->queued)
+            running.push_back({ t->id, t->conflict_keys });
+
+    queue_sched_.clear();
+    queue_sched_.set_running(std::move(running));
+    queue_sched_.set_paused(queue_paused_);
+    for (const auto &p : pending_)
+        queue_sched_.enqueue({ p.task->id, priority_for_trigger(p.task->trigger), p.task->conflict_keys });
+
+    std::vector<std::string> to_launch = queue_sched_.select_dispatchable(store_.settings.max_parallel_jobs);
+    std::vector<PendingTask> launching;
+    for (const auto &id : to_launch) {
+        auto it = std::find_if(pending_.begin(), pending_.end(), [&](const PendingTask &p) { return p.task->id == id; });
+        if (it != pending_.end()) {
+            launching.push_back(std::move(*it));
+            pending_.erase(it);
+        }
+    }
+
+    for (auto &p : pending_) {
+        p.task->queued = true;
+        p.task->detail = queue_paused_ ? "Cola en pausa: esperando reanudación"
+                                       : "En cola: esperando un hueco libre";
+    }
+    refresh_active();
+    for (auto &p : launching)
+        launch_task(std::move(p));
 }
 
 void Controller::cancel_task(const std::shared_ptr<Task> &t)
@@ -1402,9 +1631,11 @@ void Controller::cancel_task(const std::shared_ptr<Task> &t)
     }
     PendingTask p = std::move(*it);
     pending_.erase(it);
+    queue_sched_.remove(t->id);
     finish_task(t, false, true, "");
     if (p.on_done)
         p.on_done(false, true, "");
+    pump_queue();
 }
 
 void Controller::cancel_all_tasks()
@@ -1417,84 +1648,205 @@ void Controller::cancel_all_tasks()
 void Controller::launch_task(PendingTask pending)
 {
     auto t = pending.task;
-    task_running_ = true;
+    ++running_tasks_;
     t->queued = false;
     t->detail = "Iniciando…";
     t->start = std::chrono::steady_clock::now();
     refresh_active();
+    add_log("info", "Iniciada: " + t->title + "  (" + t->route + ")");
 
-    spawn([this, t, steps = std::move(pending.steps), on_done = std::move(pending.on_done)]() mutable {
+    const int max_parallel = std::max(1, std::min(8, store_.settings.max_parallel_jobs));
+    const bool use_rc = store_.settings.use_rc_daemon;
+    const std::string job_id = t->job_id;
+
+    spawn([this, t, steps = std::move(pending.steps), on_done = std::move(pending.on_done),
+           max_parallel, use_rc, job_id]() mutable {
         int64_t base_bytes = 0, base_total = 0, base_files = 0;
         bool ok = true;
         std::string err;
-        // One failing step (e.g. one unreachable destination) must not stop the other ones.
-        std::vector<std::string> failures;
-        for (auto &s : steps) {
-            if (t->handle.killed()) {
-                ok = false;
-                err = "Cancelado por el usuario.";
+
+        std::optional<NamedMutexLock> held_job_lock;
+        while (!job_id.empty() && !t->handle.killed()) {
+            auto candidate = acquire_named_mutex(job_run_mutex_name(job_id), 0);
+            if (candidate) {
+                held_job_lock = std::move(candidate);
                 break;
             }
-            if (!s.list_names.empty() && s.temp_file.empty()) {
-                s.temp_file = write_temp_lines(s.list_names);
-                if (s.temp_file.empty()) {
-                    failures.push_back("No se pudo crear la lista temporal de archivos.");
-                    continue;
-                }
-                s.opt.files_from = s.temp_file;
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
+
+        std::optional<NamedMutexLock> slot_lease;
+        while (!t->handle.killed()) {
+            auto s = acquire_transfer_slot(max_parallel, 200, nullptr);
+            if (s) {
+                slot_lease = std::move(s);
+                break;
             }
-            // Wait for a transfer started by a background job instead of failing.
-            s.opt.lock_wait_seconds = 3600;
-            PlanCollector step_plan;
-            if (s.opt.dry_run && t->plan)
-                s.opt.plan = &step_plan;
-            Stats last;
-            auto on_stats = [&](const Stats &st) {
-                last = st;
-                int64_t b = base_bytes + st.bytes, tot = base_total + st.total_bytes, f = base_files + st.transfers;
-                std::string detail = format_size(b) + " de " + format_size(tot) + "  ·  " + std::to_string(f) + " archivos";
-                if (!st.active.empty())
-                    detail += "  ·  " + st.active[0].name;
-                std::string sp = st.speed > 0 ? format_speed(st.speed) + "  ·  " + format_eta(st.eta) : "";
-                float prog = tot > 0 ? static_cast<float>(static_cast<double>(b) / static_cast<double>(tot)) : 0.f;
-                double speed = st.speed;
-                post([this, t, b, tot, f, detail, sp, prog, speed] {
-                    t->bytes = b;
-                    t->total = tot;
-                    t->files = f;
-                    t->detail = t->throttled ? detail + "  |  Google limita las peticiones" : detail;
-                    t->speed = sp;
-                    t->speed_val = speed;
-                    t->progress = prog;
-                    refresh_active();
-                });
-            };
-            auto on_log = [&, src = s.src, dst = s.dst](const std::string &level, const std::string &msg) {
-                if (level == "error" || level == "warning" || level == "notice" || level == "info")
-                    post([this, level, msg] { add_log(level, msg); });
-                if (is_throttle_message(msg))
-                    post([this, t, src, dst] { note_throttle(t, src, dst); });
-                if (is_auth_error(msg))
-                    post([this, t, src, dst] { note_auth_error(t, src, dst); });
-            };
-            OpResult r = s.file ? rc_.transfer_file(s.src, s.dst, s.mode == "move", s.opt, on_stats, on_log, &t->handle)
-                                : rc_.transfer(s.src, s.dst, s.opt, on_stats, on_log, &t->handle);
-            remove_temp_file(s.temp_file);
-            s.temp_file.clear();
-            if (s.opt.plan && r.ok)
-                t->plan->merge(std::move(step_plan), steps.size() > 1 ? s.dst : std::string());
-            base_bytes += last.bytes;
-            base_total += last.total_bytes;
-            base_files += last.transfers;
-            if (!r.ok) {
+        }
+
+        std::vector<std::string> failures;
+        if (!t->handle.killed() && slot_lease.has_value() && (job_id.empty() || held_job_lock.has_value())) {
+            for (size_t step_idx = 0; step_idx < steps.size(); ++step_idx) {
+                auto &s = steps[step_idx];
                 if (t->handle.killed()) {
                     ok = false;
                     err = "Cancelado por el usuario.";
                     break;
                 }
-                failures.push_back(steps.size() > 1 ? s.dst + ": " + r.message : r.message);
+                if (!s.list_names.empty() && s.temp_file.empty()) {
+                    s.temp_file = write_temp_lines(s.list_names);
+                    if (s.temp_file.empty()) {
+                        failures.push_back("No se pudo crear la lista temporal de archivos.");
+                        continue;
+                    }
+                    s.opt.files_from = s.temp_file;
+                }
+                PlanCollector step_plan;
+                if (s.opt.dry_run && t->plan)
+                    s.opt.plan = &step_plan;
+
+                Stats last;
+                auto on_stats = [&](const Stats &st) {
+                    last = st;
+                    int64_t b = base_bytes + st.bytes, tot = base_total + st.total_bytes, f = base_files + st.transfers;
+                    std::string detail = format_size(b) + " de " + format_size(tot) + "  ·  " + std::to_string(f) + " archivos";
+                    if (!st.active.empty())
+                        detail += "  ·  " + st.active[0].name;
+                    std::string sp = st.speed > 0 ? format_speed(st.speed) + "  ·  " + format_eta(st.eta) : "";
+                    float prog = tot > 0 ? static_cast<float>(static_cast<double>(b) / static_cast<double>(tot)) : 0.f;
+                    double speed = st.speed;
+                    post([this, t, b, tot, f, detail, sp, prog, speed] {
+                        t->bytes = b;
+                        t->total = tot;
+                        t->files = f;
+                        t->detail = t->throttled ? detail + "  |  El proveedor limita las peticiones" : detail;
+                        t->speed = sp;
+                        t->speed_val = speed;
+                        t->progress = prog;
+                        refresh_active();
+                    });
+                };
+                auto on_log = [this, t, src = s.src, dst = s.dst](const std::string &level, const std::string &msg) {
+                    if (level == "error" || level == "warning" || level == "notice" || level == "info")
+                        post([this, level, msg] { add_log(level, msg); });
+                    if (is_throttle_message(msg))
+                        post([this, t, src, dst] { note_throttle(t, src, dst); });
+                    if (is_auth_error(msg))
+                        post([this, t, src, dst] { note_auth_error(t, src, dst); });
+                };
+
+                RcClient rc_client("", "", "");
+                const bool rc_ready = use_rc && daemon_.get_client(rc_client);
+                const BackendChoice choice = choose_execution_backend(
+                    s.opt, rc_ready, rc_.will_auto_tune(s.src, s.dst, s.opt), s.file);
+
+                OpResult r;
+                if (choice.backend == ExecBackend::rc_async) {
+                    std::string why;
+                    auto blocks = rc_options_blocks(s.opt, why);
+                    const std::string endpoint = s.mode == "sync" ? "sync/sync" : s.mode == "move" ? "sync/move" : "sync/copy";
+                    nlohmann::json payload = { { "srcFs", s.src }, { "dstFs", s.dst } };
+                    if (blocks)
+                        for (auto it = blocks->begin(); it != blocks->end(); ++it)
+                            payload[it.key()] = it.value();
+
+                    std::string start_err;
+                    const std::string group = "rl/" + t->id + "/" + std::to_string(step_idx);
+                    const int64_t rc_jobid = blocks
+                        ? rc_client.start_async_job(endpoint, payload, group, start_err) : 0;
+
+                    if (rc_jobid <= 0) {
+                        r = { false, "No se pudo iniciar en el motor en segundo plano: " +
+                                         (start_err.empty() ? why : start_err) };
+                    } else {
+                        on_log("info", "Tarea ejecutándose en el motor en segundo plano (RC, trabajo " +
+                                           std::to_string(rc_jobid) + ")");
+                        bool finished = false, success = false;
+                        std::string rc_err, initial_exec_id;
+                        int comm_failures = 0;
+                        while (!finished) {
+                            if (t->handle.killed())
+                                break; // exit poll loop -> drain below stops & waits for physical stop
+                            std::string comm;
+                            auto stj = rc_client.stats_for_group(group, &comm);
+                            if (stj)
+                                on_stats(RcClient::stats_from_rc_json(*stj));
+
+                            std::string jerr;
+                            auto st = rc_client.job_status(rc_jobid, &jerr);
+                            if (st.ok) {
+                                comm_failures = 0;
+                                if (initial_exec_id.empty())
+                                    initial_exec_id = st.execute_id;
+                                if (!initial_exec_id.empty() && !st.execute_id.empty() && st.execute_id != initial_exec_id) {
+                                    rc_err = "El motor en segundo plano se reinició durante la transferencia.";
+                                    break;
+                                }
+                                if (st.finished) {
+                                    finished = true;
+                                    success = st.success;
+                                    if (!st.success)
+                                        rc_err = st.error.empty() ? "La tarea en segundo plano terminó con error." : st.error;
+                                    break;
+                                }
+                            } else {
+                                ++comm_failures;
+                                if (comm_failures >= 5) {
+                                    rc_err = "Se perdió la conexión con el motor en segundo plano durante la transferencia.";
+                                    break;
+                                }
+                            }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                        }
+
+                        // Safety invariant (C1): NEVER release the destination/job/slot locks while this RC job
+                        // could still be writing. Drain waits until job/status reports finished or rcd is dead.
+                        if (!(finished && success)) {
+                            post([this, t] {
+                                t->detail = "Deteniendo tarea en el motor en segundo plano…";
+                                refresh_active();
+                            });
+                            drain_and_stop_rc_job(rc_client, rc_jobid,
+                                                 [this] { return daemon_.child_alive(); }, {}, 400);
+                        }
+                        nlohmann::json clean_out;
+                        std::string clean_err;
+                        rc_client.call_json("core/stats-delete", { { "group", group } }, clean_out, clean_err, 2000);
+
+                        if (t->handle.killed())
+                            r = { false, "Cancelado por el usuario." };
+                        else if (finished && success)
+                            r = { true, {} };
+                        else
+                            r = { false, rc_err.empty() ? "La transferencia en segundo plano no se completó." : rc_err };
+                    }
+                } else {
+                    on_log("info", "Modo directo (CLI): " + choice.reason);
+                    r = s.file ? rc_.transfer_file(s.src, s.dst, s.mode == "move", s.opt, on_stats, on_log, &t->handle)
+                               : rc_.transfer(s.src, s.dst, s.opt, on_stats, on_log, &t->handle);
+                }
+
+                remove_temp_file(s.temp_file);
+                s.temp_file.clear();
+                if (s.opt.plan && r.ok)
+                    t->plan->merge(std::move(step_plan), steps.size() > 1 ? s.dst : std::string());
+                base_bytes += last.bytes;
+                base_total += last.total_bytes;
+                base_files += last.transfers;
+                if (!r.ok) {
+                    if (t->handle.killed()) {
+                        ok = false;
+                        err = "Cancelado por el usuario.";
+                        break;
+                    }
+                    failures.push_back(steps.size() > 1 ? s.dst + ": " + r.message : r.message);
+                }
             }
+        } else {
+            ok = false;
+            err = "Cancelado por el usuario.";
         }
+
         if (!failures.empty()) {
             ok = false;
             err = failures.front();
@@ -1510,23 +1862,22 @@ void Controller::launch_task(PendingTask pending)
             remove_temp_file(s.temp_file);
         bool cancelled = t->handle.killed();
         post([this, t, ok, cancelled, err, on_done, base_bytes, base_files]() mutable {
+            --running_tasks_;
             if (base_bytes > t->bytes)
                 t->bytes = base_bytes;
             if (base_files > t->files)
                 t->files = base_files;
-            task_running_ = false;
             finish_task(t, ok, cancelled, err);
             if (on_done)
                 on_done(ok, cancelled, err);
-            start_next_task();
+            pump_queue();
         });
     });
 }
 
 size_t Controller::update_blockers() const
 {
-    // A background job runs in another process, so only the shared transfer lock reveals it.
-    return tasks_.size() + (tasks_.empty() && transfer_lock_busy() ? 1 : 0);
+    return tasks_.size() + (transfer_lock_busy() ? 1 : 0);
 }
 
 namespace {
@@ -1745,12 +2096,13 @@ void Controller::finish_task(const std::shared_ptr<Task> &t, bool ok, bool cance
     r.progress = ok ? 1.f : t->progress;
     r.speed = S("");
     r.state = S(state);
-    const ErrorHint hint = ok || cancelled ? ErrorHint {} : explain_error(err);
-    const std::string shown_err = ok || cancelled ? err : friendly_error(err);
+    const std::string safe_err = redact_secrets(err);
+    const ErrorHint hint = ok || cancelled ? ErrorHint {} : explain_error(safe_err);
+    const std::string shown_err = ok || cancelled ? safe_err : friendly_error(safe_err);
     std::string info = ok ? (t->dry ? "Simulación · " : "") + format_size(t->bytes) + " · " + std::to_string(t->files) + " arch. · " + format_duration(secs)
                           : (cancelled ? "Cancelado" : shown_err);
     r.info = S(info);
-    r.technical = S(!ok && !cancelled && hint.known() ? err : "");
+    r.technical = S(!ok && !cancelled && hint.known() ? safe_err : "");
     r.can_retry = !ok && static_cast<bool>(t->retry);
     if (r.can_retry)
         retry_actions_[t->id] = t->retry;
@@ -1776,7 +2128,7 @@ void Controller::finish_task(const std::shared_ptr<Task> &t, bool ok, bool cance
         h.bytes = t->bytes;
         h.files = t->files;
         h.seconds = secs;
-        h.error = ok ? "" : err;
+        h.error = ok ? "" : safe_err;
         store_.add_history(std::move(h));
         persist();
         refresh_history();
@@ -2604,6 +2956,7 @@ void Controller::run_job(const std::string &id, bool dry, const std::string &tri
         running_jobs_.erase(id);
         if (Job *j = store_.find_job(id)) {
             j->last_status = ok ? "ok" : cancelled ? "" : "error";
+            j->status_ms = now_unix_ms();
             persist();
         }
         refresh_jobs();
@@ -2862,7 +3215,10 @@ void Controller::offer_background_failures()
 
 void Controller::check_schedules()
 {
-    if (!rc_.available() || background_scheduler_active_)
+    if (!rc_.available())
+        return;
+    store_.refresh_job_run_marks(std::vector<std::string>(running_jobs_.begin(), running_jobs_.end()));
+    if (background_scheduler_active_)
         return;
     int64_t now = now_unix();
     std::vector<std::string> due;
@@ -3159,7 +3515,14 @@ void Controller::load_settings_into_ui()
     B().set_set_auto_tune(s.auto_tune);
     B().set_set_update_existing(s.update_existing);
     B().set_set_background_schedules(s.background_schedules);
+    B().set_set_max_parallel_jobs(S(std::to_string(s.max_parallel_jobs)));
+    B().set_set_use_rc_daemon(s.use_rc_daemon);
+    B().set_set_rclone_config_path(S(s.rclone_config_path));
+    B().set_set_use_managed_rclone(s.use_managed_rclone);
+    B().set_set_remember_config_pass(!s.rclone_config_pass_enc.empty());
     rc_.set_auto_tune(s.auto_tune);
+    refresh_managed_rclone_status();
+    refresh_config_crypto_status();
     ui_->global<Theme>().set_dark(s.dark_theme);
 }
 
@@ -3183,6 +3546,38 @@ void Controller::apply_settings()
     s.auto_tune = B().get_set_auto_tune();
     s.update_existing = B().get_set_update_existing();
     s.background_schedules = B().get_set_background_schedules();
+    s.max_parallel_jobs = parse_int(T(B().get_set_max_parallel_jobs()), 2, 1, 8);
+    s.use_rc_daemon = B().get_set_use_rc_daemon();
+    s.use_managed_rclone = B().get_set_use_managed_rclone();
+
+    const std::string new_cfg_path = trim(T(B().get_set_rclone_config_path()));
+    bool cfg_changed = false;
+    if (new_cfg_path != s.rclone_config_path) {
+        bool mounts_active = false;
+        for (const auto &[id, rt] : mount_rt_)
+            if (rt.state != "unmounted")
+                mounts_active = true;
+        if (update_blockers() > 0 || mounts_active) {
+            toast("No se puede cambiar el archivo .conf mientras haya transferencias o montajes activos.", true);
+            load_settings_into_ui();
+            return;
+        } else if (!new_cfg_path.empty() && !plat::path_exists(new_cfg_path)) {
+            toast("No existe el archivo .conf indicado: " + new_cfg_path, true);
+            load_settings_into_ui();
+            return;
+        } else {
+            s.rclone_config_path = new_cfg_path;
+            s.rclone_config_pass_enc.clear();
+            session_config_pass_.clear();
+            cfg_changed = true;
+        }
+    }
+    if (B().get_set_remember_config_pass()) {
+        if (s.rclone_config_pass_enc.empty() && !session_config_pass_.empty())
+            s.rclone_config_pass_enc = dpapi_protect(session_config_pass_);
+    } else {
+        s.rclone_config_pass_enc.clear();
+    }
     rc_.set_auto_tune(s.auto_tune);
     if (persist())
         sync_background_scheduler();
@@ -3197,6 +3592,10 @@ void Controller::apply_settings()
     if (!had && rc_.available()) {
         load_remotes_async();
         navigate(0, "", plat::user_profile(), false);
+    } else if (cfg_changed && rc_.available()) {
+        load_remotes_async();
+        load(0);
+        load(1);
     }
 }
 
@@ -3477,8 +3876,8 @@ void Controller::bind_callbacks()
 
     b.on_history_clear([this] {
         confirm("Borrar historial", "Se borrará todo el historial de operaciones.", "Borrar", true, [this] {
-            store_.history.clear();
-            persist();
+            if (!store_.clear_history())
+                toast("No se pudo borrar el historial en disco.", true);
             refresh_history();
         });
     });
@@ -3491,6 +3890,33 @@ void Controller::bind_callbacks()
                 cancel_task(t);
     });
     b.on_cancel_all([this] { cancel_all_tasks(); });
+    b.on_toggle_queue_pause([this] {
+        queue_paused_ = !queue_paused_;
+        B().set_queue_paused(queue_paused_);
+        pump_queue();
+    });
+    b.on_apply_rc_bwlimit([this] {
+        const std::string spec = trim(T(B().get_rc_bwlimit_input()));
+        if (!valid_single_bwlimit(spec)) {
+            toast("Para el límite en vivo usa un valor simple como 2M o 512k (o vacío para quitar). Los horarios van en Ajustes.", true);
+            return;
+        }
+        RcClient client("", "", "");
+        if (!daemon_.get_client(client)) {
+            toast("El motor en segundo plano no está activo. El límite en vivo solo se aplica a tareas que corren en él.", true);
+            return;
+        }
+        toast("Aplicando límite en vivo…");
+        spawn([this, client, spec] {
+            OpResult r = client.set_bwlimit_live(spec);
+            post([this, r] {
+                if (r.ok)
+                    toast("Límite de velocidad del motor en segundo plano actualizado.");
+                else
+                    toast("No se pudo aplicar el límite: " + r.message, true);
+            });
+        });
+    });
     b.on_retry_transfer([this](slint::SharedString id) {
         auto it = retry_actions_.find(T(id));
         if (it == retry_actions_.end())
@@ -3543,6 +3969,84 @@ void Controller::bind_callbacks()
         std::string p = plat::open_file_dialog("Seleccionar rclone.exe", L"rclone.exe\0rclone.exe\0Ejecutables (*.exe)\0*.exe\0\0");
         if (!p.empty())
             B().set_set_rclone_path(S(p));
+    });
+    b.on_settings_browse_config([this] {
+        std::string p = plat::open_file_dialog("Seleccionar archivo rclone.conf",
+                                               L"Archivos de configuración (*.conf)\0*.conf\0Todos los archivos (*.*)\0*.*\0\0");
+        if (!p.empty())
+            B().set_set_rclone_config_path(S(p));
+    });
+    b.on_install_managed_rclone([this] {
+        if (managed_dl_busy_)
+            return;
+        managed_dl_busy_ = true;
+        B().set_managed_rclone_busy(true);
+        B().set_managed_rclone_status(S("Descargando rclone " + store_.settings.rclone_managed_version + " desde downloads.rclone.org…"));
+        spawn([this] {
+            const std::string ver = store_.settings.rclone_managed_version;
+            std::string out_path;
+            OpResult r = install_managed_rclone(ver, [this](int64_t done, int64_t total) {
+                const std::string msg = total > 0
+                    ? "Descargando rclone: " + format_size(done) + " de " + format_size(total)
+                    : "Descargando rclone: " + format_size(done);
+                post([this, msg] { B().set_managed_rclone_status(S(msg)); });
+            }, out_path);
+            post([this, r, out_path] {
+                managed_dl_busy_ = false;
+                B().set_managed_rclone_busy(false);
+                if (r.ok) {
+                    store_.settings.use_managed_rclone = true;
+                    B().set_set_use_managed_rclone(true);
+                    persist();
+                    refresh_rclone_state();
+                    refresh_managed_rclone_status();
+                    load_remotes_async();
+                    toast("rclone gestionado descargado y verificado (SHA-256).");
+                } else {
+                    refresh_managed_rclone_status();
+                    toast("No se pudo descargar rclone: " + r.message, true);
+                }
+            });
+        });
+    });
+    b.on_encrypt_rclone_config([this] { run_config_crypto_flow(true); });
+    b.on_decrypt_rclone_config([this] { run_config_crypto_flow(false); });
+    b.on_unlock_rclone_config([this] {
+        ask("Desbloquear configuración",
+            "Introduce la contraseña del archivo rclone.conf para desbloquearlo en esta sesión.",
+            "Contraseña del archivo de configuración", "", "Desbloquear",
+            [this](const std::string &pass) {
+                if (pass.empty())
+                    return;
+                toast("Comprobando contraseña…");
+                const std::string exe = rc_.executable();
+                const std::string cfg = store_.settings.rclone_config_path;
+                spawn([this, exe, cfg, pass] {
+                    std::vector<std::string> args = { "config", "encryption", "check" };
+                    if (!cfg.empty())
+                        args.push_back("--config=" + cfg);
+                    RunProcessOptions opts;
+                    opts.timeout_ms = 20000;
+                    opts.env_overrides.push_back({ L"RCLONE_CONFIG_PASS", utf8_to_wide(pass) });
+                    auto r = run_process(exe, args, {}, {}, nullptr, opts);
+                    const bool ok = r.exit_code == 0;
+                    post([this, ok, pass] {
+                        if (!ok) {
+                            toast("La contraseña introducida no abre la configuración.", true);
+                            return;
+                        }
+                        session_config_pass_ = pass;
+                        if (B().get_set_remember_config_pass()) {
+                            store_.settings.rclone_config_pass_enc = dpapi_protect(pass);
+                            persist();
+                        }
+                        apply_rc_config_settings();
+                        load_remotes_async();
+                        refresh_config_crypto_status();
+                        toast("Configuración desbloqueada correctamente.");
+                    });
+                });
+            });
     });
     b.on_open_data_folder([] { plat::open_path(Store::data_dir()); });
     b.on_check_updates([this] { check_updates(true); });
@@ -3604,6 +4108,12 @@ void Controller::start()
 
     poll_timer_.start(slint::TimerMode::Repeated, std::chrono::seconds(1), [this] {
         ++tick_;
+        if (tick_ % 2 == 0) {
+            B().set_motor_status(S(store_.settings.use_rc_daemon
+                ? daemon_.status_text()
+                : "Motor directo (CLI): sin demonio en segundo plano"));
+            B().set_queue_paused(queue_paused_);
+        }
         handle_retry_requests();
         sample_speed();
         if (tick_ == 6 && store_.settings.auto_update)
@@ -3624,6 +4134,7 @@ void Controller::shutdown()
 {
     for (auto &t : tasks_)
         t->handle.kill();
+    daemon_.stop();
     for (auto &[id, rt] : mount_rt_)
         if (rt.handle)
             rt.handle->kill();

@@ -1,4 +1,5 @@
 #include "platform.h"
+#include "secrets.h"
 
 #include <windows.h>
 
@@ -244,7 +245,7 @@ LONG WINAPI unhandled_filter(EXCEPTION_POINTERS *ep)
 void log_error(const std::string &message)
 {
     try {
-        write_log_line(message);
+        write_log_line(redact_secrets(message));
     } catch (...) {
     }
 }

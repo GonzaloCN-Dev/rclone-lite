@@ -1,24 +1,27 @@
-# Rclone Lite 1.6.0
+# Rclone Lite 1.7.0
 
 ## Novedades
 
-- **Sincronización bidireccional (modo «Bidireccional»):** usa `rclone bisync`. Antes de aplicar se muestra una vista previa con copias, borrados propagados y archivos que cambiaron en ambos lados. Si hay conflicto, gana el más reciente y la otra versión se conserva junto a él como `.conflict1`.
-- **Avisos de Windows cuando falla un trabajo en segundo plano**, con botón **Reintentar**. Los fallos pendientes también se ofrecen al abrir la app. Se puede desactivar en Ajustes.
-- **Exclusiones guiadas:** plantillas (node_modules, .git, temporales de Office, Thumbs.db, vendor) y **«Ver qué queda fuera»**, que lista los archivos que las reglas dejan sin tocar.
-- **Comprobar integridad:** botón «Comprobar» (`rclone check`) que muestra qué falta o difiere en el destino. En trabajos de tipo Mover avisa de que no conviene ejecutarlos con diferencias.
-- **Límites de ancho de banda por horario**, p. ej. `09:00,2M 18:00,off`, con validación del formato.
+- **Trabajos simultáneos (de 1 a 8):** ya no hace falta esperar a que termine una transferencia para empezar otra. Puedes ejecutar varias operaciones distintas a la vez (2 por defecto) con límite global coordinado también con los trabajos programados en segundo plano.
+- **Cola de trabajos mejorada:** botón **Pausar cola / Reanudar cola** (las tareas en marcha siguen, las pendientes esperan), orden de cola por prioridad y cancelación individual o de todas las tareas desde el panel inferior.
+- **Motor en segundo plano (`rclone rcd`) opcional:** Rclone Lite puede mantener un demonio local de rclone restringido a tu equipo (`127.0.0.1` con autenticación aleatoria) para ejecutar tareas compatibles de forma asíncrona y mostrar su velocidad y progreso. Puedes desactivarlo en **Ajustes → Motor rclone**.
+- **Límite de velocidad en vivo:** desde el panel de transferencias puedes cambiar el límite de ancho de banda del motor en segundo plano sin reiniciar las tareas que están dentro de él.
+- **Descarga verificada de rclone desde Ajustes:** botón opcional para descargar `rclone v1.76.0` directamente de `downloads.rclone.org`, verificar su suma **SHA-256** oficial y usarlo con un clic, sin pisar tu `rclone.exe` ni la ruta manual que configures.
+- **Perfil de `rclone.conf` alternativo y cifrado de configuración:** elige otro archivo `rclone.conf` en Ajustes y protege el archivo de configuración de rclone con contraseña (`rclone config encryption`), con desbloqueo por sesión y opción de guardar la contraseña cifrada con DPAPI de Windows para trabajos en segundo plano.
+- **Robustez en segundo plano:** los trabajos de la app y los del Programador de tareas de Windows coordinan el máximo de tareas simultáneas mediante mutexes que Windows recupera automáticamente si un proceso se cierra de golpe. El almacén local guarda con bloqueo entre procesos y fusión para no perder historial ni estados.
 
 ## Límites
 
-- La primera ejecución bidireccional de un par de carpetas debe hacerse a mano desde la app: los trabajos en segundo plano no la inician. Si cambias los filtros, hace falta repetirla.
-- En bidireccional con varios destinos, cada uno se sincroniza con el origen por separado.
-- La comprobación en destinos sin huella común (p. ej. cifrados) solo compara tamaño.
-- El botón Reintentar de la notificación usa un protocolo `rclonelite://` registrado al mostrar el primer aviso. No se ha podido verificar el aspecto de la notificación en todas las versiones de Windows.
-- El límite horario usa la hora del equipo y la aplica rclone a cada transferencia.
+- Para proteger exactamente lo que ya hacía la app, las **simulaciones (vista previa)**, la **sincronización bidireccional**, los ficheros sueltos, las selecciones con listas de archivos, las tareas con **límite de velocidad propio**, los parámetros extra personalizados y las transferencias con **Google Drive optimizado** se ejecutan en modo directo (proceso `rclone` independiente), aunque también pueden correr en paralelo entre ellas.
+- El límite de velocidad **en vivo** aplica a las tareas que corren dentro del motor en segundo plano (`rcd`), no a las que corren en procesos CLI independientes; estas conservan el límite que tenían al iniciarse.
+- Un archivo de configuración `rclone.conf` alternativo es un ajuste global de la app y solo se cambia cuando no hay transferencias ni montajes activos. Los trabajos guardados que usen nombres de remotos inexistentes en ese `.conf` fallarán hasta que esos remotos existan.
+- La contraseña del `.conf` cifrado solo se guarda para trabajos en segundo plano si activas explícitamente la casilla correspondiente en Ajustes. Si olvidas la contraseña de un `.conf` cifrado no hay forma de recuperarlo.
 
 ## Actualización
 
-Descarga `RcloneLite-Setup-1.6.0.exe` e instálalo sobre la versión anterior. Tus datos permanecen en `%APPDATA%\RcloneLite`.
+Rclone Lite **1.6.0** detecta esta versión automáticamente al arrancar (con «Actualizaciones» activado en Ajustes, unos segundos después de abrir la app) y la instala cerrando y reabriendo el programa. Desde una app ya abierta puedes pulsar **Ajustes → Buscar actualizaciones**.
+
+También puedes descargar `RcloneLite-Setup-1.7.0.exe` e instalarlo sobre la versión anterior. Tus datos, trabajos e historial permanecen en `%APPDATA%\RcloneLite`.
 
 El instalador es x64 para Windows 10/11 y no está firmado, por lo que SmartScreen podría mostrar un aviso.
 
