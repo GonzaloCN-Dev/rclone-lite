@@ -96,12 +96,13 @@ if(BUILD_TESTING)
         src/proc.cpp
         src/rclone.cpp
         src/scheduler.cpp
+        src/slots.cpp
         src/store.cpp
     )
     set_target_properties(RcloneLiteRcloneIntegrationTests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
     target_include_directories(RcloneLiteRcloneIntegrationTests PRIVATE src)
     target_compile_definitions(RcloneLiteRcloneIntegrationTests PRIVATE _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
-    target_link_libraries(RcloneLiteRcloneIntegrationTests PRIVATE nlohmann_json::nlohmann_json)
+    target_link_libraries(RcloneLiteRcloneIntegrationTests PRIVATE nlohmann_json::nlohmann_json winhttp crypt32 bcrypt)
     if(MSVC)
         target_compile_options(RcloneLiteRcloneIntegrationTests PRIVATE /utf-8 /W3 /permissive- /EHsc)
     endif()

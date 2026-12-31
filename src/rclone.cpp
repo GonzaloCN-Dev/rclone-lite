@@ -13,6 +13,7 @@
 
 #include <nlohmann/json.hpp>
 #include "jsonutil.h"
+#include "slots.h"
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
@@ -604,15 +605,7 @@ const char *transfer_busy_message()
 
 bool transfer_lock_busy()
 {
-    HANDLE m = CreateMutexW(nullptr, FALSE, L"Local\\RcloneLiteTransferInProgress");
-    if (!m)
-        return false;
-    const DWORD r = WaitForSingleObject(m, 0);
-    const bool busy = r == WAIT_TIMEOUT;
-    if (r == WAIT_OBJECT_0 || r == WAIT_ABANDONED)
-        ReleaseMutex(m);
-    CloseHandle(m);
-    return busy;
+    return any_transfer_slot_busy();
 }
 
 void PlanCollector::add(PlanItem item)
@@ -671,29 +664,8 @@ OpResult run_transfer(const Rclone &rc, std::vector<std::string> args, const Tra
 {
     if (args.size() >= 3 && (!valid_path_spec(args[1]) || !valid_path_spec(args[2])))
         return { false, "El origen o el destino no es una ruta válida." };
-    HANDLE transfer_mutex = CreateMutexW(nullptr, FALSE, L"Local\\RcloneLiteTransferInProgress");
-    if (!transfer_mutex)
-        return { false, "No se pudo preparar la protección contra transferencias simultáneas." };
-    DWORD locked = WaitForSingleObject(transfer_mutex, 0);
-    for (int waited_ms = 0; locked == WAIT_TIMEOUT && waited_ms < opt.lock_wait_seconds * 1000; waited_ms += 500) {
-        if (handle && handle->killed())
-            break;
-        locked = WaitForSingleObject(transfer_mutex, 500);
-    }
-    if (locked != WAIT_OBJECT_0 && locked != WAIT_ABANDONED) {
-        CloseHandle(transfer_mutex);
-        if (handle && handle->killed())
-            return { false, "Cancelado por el usuario." };
-        return { false, transfer_busy_message() };
-    }
-    struct TransferLock {
-        HANDLE handle;
-        ~TransferLock()
-        {
-            ReleaseMutex(handle);
-            CloseHandle(handle);
-        }
-    } lock { transfer_mutex };
+    // Cross-task serialization is owned by the caller via NamedMutexLock slots (Local\RcloneLiteSlot1..16),
+    // allowing concurrent CLI processes from the same app. No process-global mutex is held here.
     std::string filter_file;
     for (auto &f : rc.common_flags(opt, &filter_file))
         args.push_back(std::move(f));

@@ -1,4 +1,5 @@
 #include "rclone.h"
+#include "slots.h"
 #include "scheduler.h"
 #include "store.h"
 
@@ -66,27 +67,41 @@ int main()
     const std::string copied = (root / L"copied").string();
     const std::string moved = (root / L"moved").string();
 
-    HANDLE held_transfer = CreateMutexW(nullptr, TRUE, L"Local\\RcloneLiteTransferInProgress");
-    require(held_transfer != nullptr, "test can hold the global transfer lock");
-    bool probe_busy = false;
-    std::thread probe_thread([&] { probe_busy = rl::transfer_lock_busy(); });
-    probe_thread.join();
-    require(probe_busy, "the probe sees a transfer lock held by another owner");
-    rl::OpResult blocked;
-    std::thread blocked_thread([&] {
-        rl::TransferOptions blocked_options;
-        rl::ProcessHandle blocked_handle;
-        blocked = rclone.transfer(source, copied, blocked_options, {}, {}, &blocked_handle);
+    std::atomic<bool> release_holder{ false };
+    std::thread slot_holder([&] {
+        auto lease = rl::acquire_transfer_slot(2, 1000, nullptr);
+        require(lease.has_value(), "slot holder acquires a transfer slot");
+        while (!release_holder.load())
+            Sleep(10);
     });
-    blocked_thread.join();
-    require(!blocked.ok && blocked.message.find("transferencia de Rclone Lite") != std::string::npos,
-            "second transfer is rejected while another Rclone Lite transfer owns the lock");
-    ReleaseMutex(held_transfer);
-    CloseHandle(held_transfer);
-    bool probe_free = false;
-    std::thread free_thread([&] { probe_free = !rl::transfer_lock_busy(); });
-    free_thread.join();
-    require(probe_free, "the probe sees the lock free after release");
+    while (!rl::transfer_lock_busy())
+        Sleep(10);
+    std::atomic<bool> second_slot_with_cap1{ true };
+    std::thread probe_cap1([&] {
+        auto lease = rl::acquire_transfer_slot(1, 150, nullptr);
+        second_slot_with_cap1 = lease.has_value();
+    });
+    probe_cap1.join();
+    require(!second_slot_with_cap1.load(), "no free slot is found when max_parallel=1 and Slot1 is held");
+    release_holder = true;
+    slot_holder.join();
+    require(!rl::transfer_lock_busy(), "transfer slot probe reports free after release");
+
+    // Two CLI transfers with separate slots run concurrently (no internal global mutex serializes them).
+    {
+        auto lease_a = rl::acquire_transfer_slot(2, 1000, nullptr);
+        auto lease_b = rl::acquire_transfer_slot(2, 1000, nullptr);
+        require(lease_a.has_value() && lease_b.has_value(), "two distinct transfer slots are simultaneously available");
+        rl::TransferOptions par_opt;
+        rl::ProcessHandle h1, h2;
+        rl::OpResult r1, r2;
+        std::thread ta([&] { r1 = rclone.transfer(source, (root / L"par1").string(), par_opt, {}, {}, &h1); });
+        std::thread tb([&] { r2 = rclone.transfer(source, (root / L"par2").string(), par_opt, {}, {}, &h2); });
+        ta.join();
+        tb.join();
+        require(r1.ok && r2.ok && fs::exists(root / L"par1" / L"keep.txt") && fs::exists(root / L"par2" / L"keep.txt"),
+                "parallel CLI transfers holding distinct slots both complete successfully");
+    }
 
     rl::set_update_marker(true);
     require(rl::update_marker_active(rl::now_unix()), "update marker is active right after being set");
@@ -96,20 +111,6 @@ int main()
     require(rl::run_scheduled_jobs_headless() == 0, "headless run is skipped while an update marker exists");
     rl::set_update_marker(false);
     require(!rl::update_marker_active(rl::now_unix()), "update marker is cleared");
-
-    HANDLE queued_lock = CreateMutexW(nullptr, TRUE, L"Local\\RcloneLiteTransferInProgress");
-    require(queued_lock != nullptr, "test can hold the lock for the queue check");
-    std::thread releaser([&] {
-        Sleep(1200);
-        ReleaseMutex(queued_lock);
-    });
-    rl::TransferOptions queued_options;
-    queued_options.lock_wait_seconds = 10;
-    rl::ProcessHandle queued_handle;
-    auto queued = rclone.transfer(source, (root / L"queued").string(), queued_options, {}, {}, &queued_handle);
-    releaser.join();
-    CloseHandle(queued_lock);
-    require(queued.ok && fs::exists(root / L"queued" / L"keep.txt"), "a queued transfer waits for the lock and then runs");
 
     rl::TransferOptions copy_options;
     rl::ProcessHandle copy_handle;
