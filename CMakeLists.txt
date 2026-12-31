@@ -41,6 +41,8 @@ add_executable(RcloneLite WIN32
     src/store.cpp
     src/platform.cpp
     src/updater.cpp
+    src/secrets.cpp
+    src/passwords.cpp
     resources/app.rc
 )
 
@@ -51,7 +53,7 @@ if(MSVC)
     target_link_options(RcloneLite PRIVATE /ENTRY:mainCRTStartup)
 endif()
 
-target_link_libraries(RcloneLite PRIVATE Slint::Slint nlohmann_json::nlohmann_json)
+target_link_libraries(RcloneLite PRIVATE Slint::Slint nlohmann_json::nlohmann_json winhttp crypt32 bcrypt)
 set_property(TARGET RcloneLite PROPERTY SLINT_EMBED_RESOURCES embed-files)
 slint_target_sources(RcloneLite ui/app.slint)
 
@@ -65,17 +67,21 @@ include(CTest)
 if(BUILD_TESTING)
     add_executable(RcloneLiteLogicTests
         tests/logic_tests.cpp
+        tests/proc_tests.cpp
+        tests/secrets_tests.cpp
         src/diagnostics.cpp
+        src/passwords.cpp
         src/platform.cpp
         src/proc.cpp
+        src/secrets.cpp
         src/rclone.cpp
         src/scheduler.cpp
         src/store.cpp
     )
     set_target_properties(RcloneLiteLogicTests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-    target_include_directories(RcloneLiteLogicTests PRIVATE src)
+    target_include_directories(RcloneLiteLogicTests PRIVATE src tests)
     target_compile_definitions(RcloneLiteLogicTests PRIVATE _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
-    target_link_libraries(RcloneLiteLogicTests PRIVATE nlohmann_json::nlohmann_json)
+    target_link_libraries(RcloneLiteLogicTests PRIVATE nlohmann_json::nlohmann_json winhttp crypt32 bcrypt)
     if(MSVC)
         target_compile_options(RcloneLiteLogicTests PRIVATE /utf-8 /W3 /permissive- /EHsc)
     endif()

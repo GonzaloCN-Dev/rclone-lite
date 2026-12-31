@@ -4,6 +4,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace rl {
@@ -16,6 +17,8 @@ struct ProcessResult {
 };
 
 using LineCallback = std::function<void(const std::string &)>;
+
+struct RunProcessOptions;
 
 // Handle to a running child process. Safe to kill() from any thread.
 class ProcessHandle {
@@ -31,18 +34,27 @@ public:
 private:
     friend ProcessResult run_process(const std::string &, const std::vector<std::string> &,
                                      const LineCallback &, const LineCallback &,
-                                     ProcessHandle *);
+                                     ProcessHandle *, const RunProcessOptions &);
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
     std::atomic<bool> killed_{false};
 };
 
-// Runs `exe args...` hidden (no console window), blocks until it exits.
+struct RunProcessOptions {
+    int timeout_ms = 0; // 0 = wait indefinitely (legacy behaviour); >0 kills child and sets exit_code to -2 on timeout
+    std::vector<std::pair<std::wstring, std::wstring>> env_overrides; // private environment for this child only
+};
+
+// Builds a sorted Windows Unicode environment block (KEY=VALUE\0...\0\0) merging current env with overrides.
+std::wstring build_environment_block(const std::vector<std::pair<std::wstring, std::wstring>> &overrides);
+
+// Runs `exe args...` hidden (no console window), blocks until it exits (or timeout_ms / kill()).
 // Optional callbacks receive complete lines as they arrive. Output is also
 // collected in the result unless a callback for that stream is supplied.
 ProcessResult run_process(const std::string &exe, const std::vector<std::string> &args,
                           const LineCallback &on_stdout = {}, const LineCallback &on_stderr = {},
-                          ProcessHandle *handle = nullptr);
+                          ProcessHandle *handle = nullptr, const RunProcessOptions &options = {});
 
 std::wstring utf8_to_wide(const std::string &s);
 std::string wide_to_utf8(const std::wstring &s);

@@ -1,4 +1,5 @@
 #include "rclone.h"
+#include "test_assert.h"
 #include "close_policy.h"
 #include "diagnostics.h"
 #include "scheduler.h"
@@ -215,6 +216,9 @@ int main()
     missing.queried = true;
     require(summarize_background(true, true, missing, clean).problem, "a missing Windows task is reported");
     require(!summarize_background(false, true, task, clean).problem, "disabled background runs are not a problem");
+
+    run_proc_tests();
+    run_secrets_tests();
 
     std::cout << "All logic tests passed.\n";
     return 0;

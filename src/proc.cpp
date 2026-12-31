@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <map>
 #include <mutex>
 #include <thread>
 
@@ -113,16 +114,62 @@ void pump(HANDLE pipe, const LineCallback &cb, std::string &collected)
 }
 } // namespace
 
+namespace {
+
+struct WStrCI {
+    bool operator()(const std::wstring &a, const std::wstring &b) const { return _wcsicmp(a.c_str(), b.c_str()) < 0; }
+};
+
+} // namespace
+
+std::wstring build_environment_block(const std::vector<std::pair<std::wstring, std::wstring>> &overrides)
+{
+    std::map<std::wstring, std::wstring, WStrCI> vars;
+    if (wchar_t *env = GetEnvironmentStringsW()) {
+        for (const wchar_t *p = env; *p; p += std::char_traits<wchar_t>::length(p) + 1) {
+            const std::wstring entry(p);
+            const size_t eq = entry.find(L'=');
+            // Skip pseudo variables such as "=C:=C:\dir" (they confuse overrides and rclone never needs them).
+            if (eq != std::wstring::npos && eq > 0)
+                vars[entry.substr(0, eq)] = entry.substr(eq + 1);
+        }
+        FreeEnvironmentStringsW(env);
+    }
+    for (const auto &[k, v] : overrides) {
+        if (!k.empty() && k.find(L'=') == std::wstring::npos)
+            vars[k] = v;
+    }
+    std::wstring block;
+    for (const auto &[k, v] : vars) {
+        block += k;
+        block.push_back(L'=');
+        block += v;
+        block.push_back(L'\0');
+    }
+    block.push_back(L'\0');
+    if (block.size() < 2)
+        block.push_back(L'\0');
+    return block;
+}
+
 ProcessResult run_process(const std::string &exe, const std::vector<std::string> &args,
                           const LineCallback &on_stdout, const LineCallback &on_stderr,
-                          ProcessHandle *handle)
+                          ProcessHandle *handle, const RunProcessOptions &options)
 {
     ProcessResult result;
 
     SECURITY_ATTRIBUTES sa { sizeof(sa), nullptr, TRUE };
     HANDLE out_r = nullptr, out_w = nullptr, err_r = nullptr, err_w = nullptr;
-    if (!CreatePipe(&out_r, &out_w, &sa, 0) || !CreatePipe(&err_r, &err_w, &sa, 0))
+    if (!CreatePipe(&out_r, &out_w, &sa, 0)) {
+        if (err_r) CloseHandle(err_r);
+        if (err_w) CloseHandle(err_w);
         return result;
+    }
+    if (!CreatePipe(&err_r, &err_w, &sa, 0)) {
+        CloseHandle(out_r);
+        CloseHandle(out_w);
+        return result;
+    }
     SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0);
 
@@ -133,6 +180,11 @@ ProcessResult run_process(const std::string &exe, const std::vector<std::string>
     for (const auto &a : args)
         cmd += L" " + quote_arg(utf8_to_wide(a));
 
+    std::wstring env_block;
+    const bool custom_env = !options.env_overrides.empty();
+    if (custom_env)
+        env_block = build_environment_block(options.env_overrides);
+
     STARTUPINFOW si {};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
@@ -142,9 +194,9 @@ ProcessResult run_process(const std::string &exe, const std::vector<std::string>
     si.hStdError = err_w;
 
     PROCESS_INFORMATION pi {};
+    DWORD flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
     BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE,
-                             CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, nullptr, nullptr, &si,
-                             &pi);
+                             flags, custom_env ? env_block.data() : nullptr, nullptr, &si, &pi);
     CloseHandle(out_w);
     CloseHandle(err_w);
     if (nul_in && nul_in != INVALID_HANDLE_VALUE)
@@ -163,14 +215,32 @@ ProcessResult run_process(const std::string &exe, const std::vector<std::string>
             TerminateProcess(pi.hProcess, 1);
     }
 
+    std::thread t_out([&] { pump(out_r, on_stdout, result.out); });
     std::thread t_err([&] { pump(err_r, on_stderr, result.err); });
-    pump(out_r, on_stdout, result.out);
+
+    bool timed_out = false;
+    if (options.timeout_ms > 0) {
+        const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(options.timeout_ms);
+        for (;;) {
+            DWORD w = WaitForSingleObject(pi.hProcess, 50);
+            if (w != WAIT_TIMEOUT)
+                break;
+            if (GetTickCount64() >= deadline) {
+                timed_out = true;
+                TerminateProcess(pi.hProcess, 1);
+                break;
+            }
+        }
+    } else {
+        WaitForSingleObject(pi.hProcess, INFINITE);
+    }
+
+    t_out.join();
     t_err.join();
 
-    WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD code = 1;
     GetExitCodeProcess(pi.hProcess, &code);
-    result.exit_code = static_cast<int>(code);
+    result.exit_code = timed_out ? -2 : static_cast<int>(code);
 
     if (handle) {
         std::lock_guard lock(handle->impl_->m);
