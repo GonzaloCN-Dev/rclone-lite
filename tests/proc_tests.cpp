@@ -1,3 +1,5 @@
+#include <windows.h>
+
 #include "proc.h"
 #include "test_assert.h"
 
@@ -71,4 +73,19 @@ void run_proc_tests()
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
     test_require(slow.exit_code != 0 && ms < 6000,
                  "run_process kills and returns when timeout_ms expires instead of waiting forever");
+
+    // Grandchild inheriting pipes outlives its parent process: run_process must not block on pipe EOF for 8 seconds.
+    wchar_t self[MAX_PATH];
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    int slen = WideCharToMultiByte(CP_UTF8, 0, self, -1, nullptr, 0, nullptr, nullptr);
+    std::string self_utf8(static_cast<size_t>(slen > 0 ? slen - 1 : 0), '\0');
+    if (slen > 0)
+        WideCharToMultiByte(CP_UTF8, 0, self, -1, self_utf8.data(), slen, nullptr, nullptr);
+
+    const auto g0 = std::chrono::steady_clock::now();
+    const auto gr = run_process(self_utf8, { "--spawn-grandchild-holder" },
+                                {}, {}, nullptr, RunProcessOptions { 12000, {} });
+    const auto gms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - g0).count();
+    test_require(gr.exit_code == 0 && gr.out.find("parent done") != std::string::npos && gms < 4500,
+                 "run_process returns promptly when child exits even if a grandchild still holds pipe handles");
 }

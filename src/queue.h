@@ -13,13 +13,13 @@ constexpr int kPrioManual = 3;     // interactive user actions and previews
 struct QueueEntry {
     std::string id;
     int priority = kPrioScheduled;
-    std::string conflict_key;
+    std::vector<std::string> conflict_keys;
     uint64_t seq = 0;
 };
 
 struct RunningEntry {
     std::string id;
-    std::string conflict_key;
+    std::vector<std::string> conflict_keys;
 };
 
 class QueueScheduler {

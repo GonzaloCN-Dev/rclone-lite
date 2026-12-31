@@ -135,6 +135,53 @@ void run_rc_tests()
     auto fb = rc_options_blocks(filt, why);
     test_require(fb.has_value() && (*fb)["filter"].is_array() && (*fb)["filter"].size() == 2 &&
                      (*fb).value("checksum", false) && (*fb).value("update", false) &&
-                     (*fb).value("bwlimit", std::string()) == "2M",
-                 "rc_options_blocks maps flat snake_case filter and config options");
+                     !fb->contains("bwlimit"),
+                 "rc_options_blocks maps filter/options and never claims per-task bwlimit applies in RC");
+
+    TransferOptions bw_opt = plain; bw_opt.bwlimit = "2M";
+    test_require(choose_execution_backend(bw_opt, true, false).backend == ExecBackend::cli_child,
+                 "per-task bwlimit non-empty -> CLI so rclone actually throttles that task");
+
+    test_require(valid_single_bwlimit("2M") && valid_single_bwlimit("512k") && valid_single_bwlimit("") &&
+                     valid_single_bwlimit("off") && !valid_single_bwlimit("09:00,2M 18:00,off") &&
+                     !valid_single_bwlimit("09:00,2M") && !valid_single_bwlimit("fast"),
+                 "valid_single_bwlimit accepts simple rates only and rejects timetable strings");
+
+    // C1: drain_and_stop_rc_job must keep calling stop_job until accepted and wait for finished (or process death).
+    {
+        int stop_calls = 0, status_calls = 0;
+        bool stop_rejects_once = true;
+        HttpTransport mock_stop = [&](const std::string &, const std::string &url, const std::string &,
+                                     const std::string &, const std::string &, int) -> HttpResponse {
+            HttpResponse r; r.ok = true; r.status = 200;
+            if (url.find("job/stop") != std::string::npos) {
+                ++stop_calls;
+                if (stop_rejects_once) {
+                    stop_rejects_once = false;
+                    r.status = 500; r.body = R"({"error":"busy"})";
+                    return r;
+                }
+                r.body = "{}";
+                return r;
+            }
+            ++status_calls;
+            r.body = status_calls >= 5 ? R"({"finished":true,"error":""})" : R"({"finished":false,"error":""})";
+            return r;
+        };
+        RcClient drain_client("http://127.0.0.1:1", "u", "p", mock_stop);
+        drain_and_stop_rc_job(drain_client, 77, [] { return true; }, {}, 1);
+        test_require(status_calls >= 5, "drain waits until job/status reports finished, not merely after stop_job ACK");
+        test_require(stop_calls >= 2, "drain retries job/stop after a failed stop attempt");
+    }
+    {
+        // When rcd process dies while job status cannot be queried, drain returns once process is confirmed dead.
+        HttpTransport failing_transport = [](const std::string &, const std::string &, const std::string &,
+                                            const std::string &, const std::string &, int) -> HttpResponse {
+            HttpResponse r; r.error = "connection refused"; return r;
+        };
+        RcClient dead_client("http://127.0.0.1:1", "u", "p", failing_transport);
+        int alive_checks = 0;
+        drain_and_stop_rc_job(dead_client, 78, [&] { return ++alive_checks < 5; }, {}, 1);
+        test_require(alive_checks >= 5, "drain holds until rcd process liveness ends or job reports finished");
+    }
 }

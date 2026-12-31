@@ -13,6 +13,7 @@
 
 #include <nlohmann/json.hpp>
 #include "jsonutil.h"
+#include "secrets.h"
 #include "slots.h"
 
 namespace fs = std::filesystem;
@@ -73,7 +74,8 @@ json job_to_json(const Job &j)
                  { "last_run", j.schedule.last_run } } },
              { "created", j.created },
              { "last_run", j.last_run },
-             { "last_status", j.last_status } };
+             { "last_status", j.last_status },
+             { "status_ms", j.status_ms } };
 }
 
 Job job_from_json(const json &j)
@@ -101,6 +103,7 @@ Job job_from_json(const json &j)
     job.created = jv(j, "created", static_cast<int64_t>(0));
     job.last_run = jv(j, "last_run", static_cast<int64_t>(0));
     job.last_status = jv(j, "last_status", "");
+    job.status_ms = jv(j, "status_ms", static_cast<int64_t>(0));
     return job;
 }
 
@@ -164,6 +167,7 @@ Settings settings_from_json(const json &j)
     s.auto_tune = jv(j, "auto_tune", true);
     s.update_existing = jv(j, "update_existing", false);
     s.background_schedules = jv(j, "background_schedules", false);
+    s.history_cleared_at = jv(j, "history_cleared_at", static_cast<int64_t>(0));
     s.max_parallel_jobs = std::clamp(jv(j, "max_parallel_jobs", 2), 1, 8);
     s.use_rc_daemon = jv(j, "use_rc_daemon", true);
     s.use_managed_rclone = jv(j, "use_managed_rclone", false);
@@ -189,6 +193,7 @@ json settings_to_json(const Settings &s)
              { "auto_tune", s.auto_tune },
              { "update_existing", s.update_existing },
              { "background_schedules", s.background_schedules },
+             { "history_cleared_at", s.history_cleared_at },
              { "max_parallel_jobs", s.max_parallel_jobs },
              { "use_rc_daemon", s.use_rc_daemon },
              { "use_managed_rclone", s.use_managed_rclone },
@@ -213,7 +218,7 @@ json history_to_json(const std::vector<HistoryEntry> &history)
     for (const auto &h : history)
         arr.push_back({ { "time", h.time }, { "job", h.job }, { "mode", h.mode }, { "source", h.source },
                         { "destination", h.destination }, { "status", h.status }, { "trigger", h.trigger },
-                        { "bytes", h.bytes }, { "files", h.files }, { "seconds", h.seconds }, { "error", h.error } });
+                        { "bytes", h.bytes }, { "files", h.files }, { "seconds", h.seconds }, { "error", redact_secrets(h.error) } });
     return arr;
 }
 
@@ -341,6 +346,12 @@ TransferOptions options_from_json(const json &j)
     return options_from_json_impl(j);
 }
 
+int64_t now_unix_ms()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
 int64_t now_unix()
 {
     return std::chrono::duration_cast<std::chrono::seconds>(
@@ -456,22 +467,43 @@ bool Store::save() const
     // Merge with any concurrent updates made by a background process under StoreLock.
     std::vector<Job> out_jobs = jobs;
     std::vector<HistoryEntry> out_history = history;
+    int64_t cleared_at = settings.history_cleared_at;
+    json sj;
+    if (read_json_quiet(dir / L"settings.json", sj) && sj.is_object())
+        cleared_at = std::max(cleared_at, settings_from_json(sj).history_cleared_at);
+
     json dj;
     if (read_json_quiet(dir / L"jobs.json", dj) && dj.is_array()) {
         for (const auto &e : dj) {
             Job dj_job = job_from_json(e);
             for (auto &local : out_jobs)
-                if (local.id == dj_job.id && dj_job.last_run > local.last_run) {
-                    local.last_run = dj_job.last_run;
-                    local.last_status = dj_job.last_status;
-                    local.schedule.last_run = dj_job.schedule.last_run;
+                if (local.id == dj_job.id) {
+                    const int64_t lt = local.status_ms > 0 ? local.status_ms : local.last_run * 1000;
+                    const int64_t dt = dj_job.status_ms > 0 ? dj_job.status_ms : dj_job.last_run * 1000;
+                    if (dt > lt || (dt == lt && local.last_status.empty() && !dj_job.last_status.empty())) {
+                        local.last_run = dj_job.last_run;
+                        local.last_status = dj_job.last_status;
+                        local.status_ms = dj_job.status_ms;
+                        local.schedule.last_run = dj_job.schedule.last_run;
+                    }
                 }
         }
     }
-    if (read_json_quiet(dir / L"history.json", dj))
-        out_history = merge_histories(history, parse_history_json(dj));
+    if (read_json_quiet(dir / L"history.json", dj)) {
+        std::vector<HistoryEntry> disk_hist;
+        for (const auto &h : parse_history_json(dj))
+            if (h.time >= cleared_at)
+                disk_hist.push_back(h);
+        std::vector<HistoryEntry> local_hist;
+        for (const auto &h : history)
+            if (h.time >= cleared_at)
+                local_hist.push_back(h);
+        out_history = merge_histories(local_hist, disk_hist);
+    }
 
-    put(L"settings.json", settings_to_json(settings).dump(2, ' ', false, json::error_handler_t::replace));
+    Settings s_out = settings;
+    s_out.history_cleared_at = cleared_at;
+    put(L"settings.json", settings_to_json(s_out).dump(2, ' ', false, json::error_handler_t::replace));
     put(L"jobs.json", jobs_to_json(out_jobs).dump(2, ' ', false, json::error_handler_t::replace));
     put(L"history.json", history_to_json(out_history).dump(1, ' ', false, json::error_handler_t::replace));
 
@@ -497,23 +529,35 @@ bool Store::save_for_jobs(const std::vector<std::string> &job_ids)
         return false;
     }
     fs::path dir = fs::path(utf8_to_wide(data_dir()));
+    std::error_code ec;
 
-    Settings disk_settings = settings;
-    json sj;
-    if (read_json_quiet(dir / L"settings.json", sj) && sj.is_object())
-        disk_settings = settings_from_json(sj);
-
-    std::vector<Job> disk_jobs;
     json dj;
-    if (read_json_quiet(dir / L"jobs.json", dj) && dj.is_array())
+    if (fs::exists(dir / L"jobs.json", ec) && !read_json_quiet(dir / L"jobs.json", dj)) {
+        save_error = "jobs.json no se pudo leer para fusionar (no se sobrescribe)";
+        return false;
+    }
+    std::vector<Job> disk_jobs;
+    if (dj.is_array())
         for (const auto &e : dj)
             if (e.is_object())
                 disk_jobs.push_back(job_from_json(e));
 
-    std::vector<HistoryEntry> disk_history;
-    if (read_json_quiet(dir / L"history.json", dj))
-        disk_history = parse_history_json(dj);
+    json hj;
+    if (fs::exists(dir / L"history.json", ec) && !read_json_quiet(dir / L"history.json", hj)) {
+        save_error = "history.json no se pudo leer para fusionar (no se sobrescribe)";
+        return false;
+    }
+    int64_t cleared_at = 0;
+    json sj;
+    if (read_json_quiet(dir / L"settings.json", sj) && sj.is_object())
+        cleared_at = settings_from_json(sj).history_cleared_at;
 
+    std::vector<HistoryEntry> disk_history;
+    for (const auto &h : parse_history_json(hj))
+        if (h.time >= cleared_at)
+            disk_history.push_back(h);
+
+    const int64_t stamp_ms = now_unix_ms();
     for (const auto &id : job_ids) {
         const Job *local = find_job(id);
         if (!local)
@@ -523,12 +567,15 @@ bool Store::save_for_jobs(const std::vector<std::string> &job_ids)
                 djb.last_run = local->last_run;
                 djb.last_status = local->last_status;
                 djb.schedule.last_run = local->schedule.last_run;
+                djb.status_ms = stamp_ms;
             }
     }
 
-    // Only local history entries that aren't already on disk get merged.
+    // Only local history entries newer than any clear and not already on disk get merged.
     std::vector<HistoryEntry> fresh_local;
     for (const auto &h : history) {
+        if (h.time < cleared_at)
+            continue;
         const std::string key = history_key(h);
         bool exists = false;
         for (const auto &dh : disk_history)
@@ -541,29 +588,67 @@ bool Store::save_for_jobs(const std::vector<std::string> &job_ids)
     }
     std::vector<HistoryEntry> merged_history = merge_histories(fresh_local, disk_history);
 
-    // Preserve exact mounts array from disk so GUI mount edits are never overwritten.
-    std::string mounts_json_text;
-    {
-        std::string raw;
-        if (read_file(dir / L"mounts.json", raw) && json::accept(raw))
-            mounts_json_text = raw;
-    }
-
+    // Writes ONLY jobs.json and history.json (never clobbers settings.json or mounts.json).
     std::string failed;
     auto put = [&](const wchar_t *name, const std::string &data) {
-        if (!data.empty() && !write_file_atomic(dir / name, data))
+        if (!write_file_atomic(dir / name, data))
             failed += (failed.empty() ? "" : ", ") + wide_to_utf8(name);
     };
-    put(L"settings.json", settings_to_json(disk_settings).dump(2, ' ', false, json::error_handler_t::replace));
     put(L"jobs.json", jobs_to_json(disk_jobs).dump(2, ' ', false, json::error_handler_t::replace));
     put(L"history.json", history_to_json(merged_history).dump(1, ' ', false, json::error_handler_t::replace));
-    if (!mounts_json_text.empty())
-        put(L"mounts.json", mounts_json_text);
 
     // Deliberately does NOT mutate this->jobs or this->history: callers (e.g. run_due_jobs_unlocked)
     // iterate over store.jobs by reference while calling save_for_jobs, so mutating containers would dangle them.
     save_error = failed;
     return failed.empty();
+}
+
+bool Store::clear_history()
+{
+    auto lock = acquire_named_mutex(store_lock_mutex_name(), 5000);
+    if (!lock)
+        return false;
+    fs::path dir = fs::path(utf8_to_wide(data_dir()));
+    const int64_t now_s = now_unix();
+    Settings disk_s = settings;
+    json sj;
+    if (read_json_quiet(dir / L"settings.json", sj) && sj.is_object())
+        disk_s = settings_from_json(sj);
+    disk_s.history_cleared_at = now_s;
+    settings.history_cleared_at = now_s;
+    history.clear();
+
+    const bool ok1 = write_file_atomic(dir / L"history.json", "[]");
+    const bool ok2 = write_file_atomic(dir / L"settings.json",
+                                       settings_to_json(disk_s).dump(2, ' ', false, json::error_handler_t::replace));
+    return ok1 && ok2;
+}
+
+void Store::refresh_job_run_marks(const std::vector<std::string> &exclude_ids)
+{
+    std::error_code ec;
+    fs::path path = fs::path(utf8_to_wide(data_dir())) / L"jobs.json";
+    if (!fs::exists(path, ec))
+        return;
+    json dj;
+    if (!read_json_quiet(path, dj) || !dj.is_array())
+        return;
+    std::vector<std::string> excl = exclude_ids;
+    for (const auto &e : dj) {
+        if (!e.is_object())
+            continue;
+        const std::string id = jv(e, "id", std::string());
+        if (id.empty() || std::find(excl.begin(), excl.end(), id) != excl.end())
+            continue;
+        Job dj_job = job_from_json(e);
+        for (auto &local : jobs)
+            if (local.id == id) {
+                local.last_run = dj_job.last_run;
+                local.schedule.last_run = dj_job.schedule.last_run;
+                local.last_status = dj_job.last_status;
+                local.status_ms = dj_job.status_ms;
+            }
+    }
 }
 
 Job *Store::find_job(const std::string &id)
@@ -584,6 +669,7 @@ MountDef *Store::find_mount(const std::string &id)
 
 void Store::add_history(HistoryEntry h)
 {
+    h.error = redact_secrets(h.error);
     history.insert(history.begin(), std::move(h));
     if (history.size() > kMaxHistory)
         history.resize(kMaxHistory);

@@ -59,4 +59,24 @@ void run_secrets_tests()
     test_require(constant_time_equals("abc", "abc") && !constant_time_equals("abc", "abd") &&
                      !constant_time_equals("abc", "ab"),
                  "constant_time_equals compares values and lengths");
+
+    // Regression tests for quoted values, commas inside passwords and URLs without credentials.
+    const std::string q1 = redact_secrets("--password \"SuperSecret\" resto");
+    test_require(q1.find("SuperSecret") == std::string::npos, "quoted --password value fully redacted, closing quote cleaned");
+    const std::string q2 = redact_secrets("--password='otro secreto' resto");
+    test_require(q2.find("otro secreto") == std::string::npos, "single-quoted --password value fully redacted");
+    const std::string q3 = redact_secrets("--password=abc,def siguiente");
+    test_require(q3.find("abc") == std::string::npos && q3.find("def") == std::string::npos &&
+                     q3.find("siguiente") != std::string::npos,
+                 "commas inside unquoted password value do not leak the rest of the password");
+    // URL without '@' in authority followed later on the line by an email '@' must not redact unrelated text or hang.
+    const std::string many_urls =
+        "GET https://example.com/a?x=1  contacto@correo.com  GET https://h2/b  fin";
+    const std::string mu = redact_secrets(many_urls);
+    test_require(mu.find("example.com/a?x=1") != std::string::npos && mu.find("contacto@correo.com") != std::string::npos &&
+                     mu.find("h2/b") != std::string::npos,
+                 "URLs without userinfo and unrelated @ elsewhere are preserved intact");
+    const std::string u_with = redact_secrets("https://user:Pass123@example.com/ruta");
+    test_require(u_with.find("Pass123") == std::string::npos && u_with.find("example.com/ruta") != std::string::npos,
+                 "URL userinfo redacted while path preserved");
 }

@@ -124,11 +124,19 @@ std::string RcdDaemon::status_text() const
     }
 }
 
-void RcdDaemon::set_process_runner_for_tests(LongProcessRunner fn, HttpTransport probe_transport, double backoff_scale)
+bool RcdDaemon::child_alive() const
+{
+    std::lock_guard lk(mu_);
+    return child_alive_flag_ && child_alive_flag_->load();
+}
+
+void RcdDaemon::set_process_runner_for_tests(LongProcessRunner fn, HttpTransport probe_transport, double backoff_scale,
+                                             int readiness_timeout_ms)
 {
     runner_ = std::move(fn);
     probe_transport_ = std::move(probe_transport);
     backoff_scale_ = backoff_scale;
+    readiness_timeout_ms_ = readiness_timeout_ms;
 }
 
 void RcdDaemon::supervise(std::string exe, std::string config_path, std::string config_pass)
@@ -159,6 +167,7 @@ void RcdDaemon::supervise(std::string exe, std::string config_path, std::string 
         auto args = build_rcd_args(spec);
         auto handle = std::make_shared<ProcessHandle>();
         auto child_done = std::make_shared<std::atomic<bool>>(false);
+        auto running_flag = std::make_shared<std::atomic<bool>>(true);
         RcClient candidate("http://127.0.0.1:" + std::to_string(spec.port), spec.user, spec.pass, transport);
 
         {
@@ -166,16 +175,19 @@ void RcdDaemon::supervise(std::string exe, std::string config_path, std::string 
             state_ = DaemonState::starting;
             port_ = spec.port;
             active_handle_ = handle;
+            child_alive_flag_ = running_flag;
         }
 
-        // Lambda captures ONLY copies/shared_ptrs -> safe even if detached after safety timeout.
-        std::thread child([runner, exe, args, handle, ropts, child_done]() mutable {
+        // Lambda captures ONLY value/shared_ptr copies -> safe even if detached after safety timeout.
+        std::thread child([runner, exe, args, handle, ropts, child_done, running_flag]() mutable {
             runner(exe, args, handle.get(), ropts);
+            running_flag->store(false);
             child_done->store(true);
         });
 
         bool reached_ready = false;
-        const auto ready_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        const auto ready_start = std::chrono::steady_clock::now();
+        const auto ready_deadline = ready_start + std::chrono::milliseconds(readiness_timeout_ms_);
         while (!child_done->load() && !stop_.load() && std::chrono::steady_clock::now() < ready_deadline) {
             nlohmann::json out;
             std::string err;
@@ -189,40 +201,52 @@ void RcdDaemon::supervise(std::string exe, std::string config_path, std::string 
                 break;
             }
             std::unique_lock lk(mu_);
-            cv_.wait_for(lk, std::chrono::milliseconds(200), [&] { return stop_.load(); });
+            cv_.wait_for(lk, std::chrono::milliseconds(100), [&] { return stop_.load(); });
         }
 
-        if (stop_.load()) {
+        // Never reached readiness (or process exited during it): ensure no hung/orphan process stays behind.
+        if (!reached_ready)
             handle->kill();
-        }
 
         while (!child_done->load() && !stop_.load()) {
             std::unique_lock lk(mu_);
             cv_.wait_for(lk, std::chrono::milliseconds(100));
         }
+        if (stop_.load())
+            handle->kill();
 
-        // Ensure child has exited before joining; safety timeout detaches only value-owning lambda.
-        if (!child_done->load()) {
-            std::unique_lock lk(mu_);
-            cv_.wait_for(lk, std::chrono::seconds(5), [&] { return child_done->load(); });
-        }
+        // Poll child_done on short intervals (not a single 5s cv wait) so stop() returns quickly.
+        const auto join_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!child_done->load() && std::chrono::steady_clock::now() < join_deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
         if (child_done->load())
             child.join();
         else
             child.detach();
+        running_flag->store(false);
 
+        const bool lived_healthy = reached_ready &&
+            (std::chrono::steady_clock::now() - ready_start) >= std::chrono::milliseconds(30000);
+        bool stopped_now = false;
         {
             std::lock_guard lk(mu_);
             active_handle_.reset();
-            if (stop_.load())
+            if (child_alive_flag_ == running_flag)
+                child_alive_flag_.reset();
+            if (stop_.load()) {
                 state_ = DaemonState::stopped;
+                stopped_now = true;
+            } else {
+                state_ = DaemonState::starting; // never report ready for a dead port during backoff
+            }
         }
-        if (stop_.load())
+        if (stopped_now)
             break;
 
-        if (reached_ready) {
+        if (reached_ready && lived_healthy) {
+            failures = 0;
             std::unique_lock lk(mu_);
-            cv_.wait_for(lk, std::chrono::milliseconds(static_cast<int>(1000 * backoff_scale_)),
+            cv_.wait_for(lk, std::chrono::milliseconds(std::max(10, static_cast<int>(1000 * backoff_scale_))),
                          [&] { return stop_.load(); });
             continue;
         }
@@ -235,7 +259,7 @@ void RcdDaemon::supervise(std::string exe, std::string config_path, std::string 
         }
         const double secs = std::min(30.0, std::pow(2.0, failures - 1)) * backoff_scale_;
         std::unique_lock lk(mu_);
-        cv_.wait_for(lk, std::chrono::milliseconds(static_cast<int>(secs * 1000)),
+        cv_.wait_for(lk, std::chrono::milliseconds(std::max(1, static_cast<int>(secs * 1000))),
                      [&] { return stop_.load(); });
     }
 
@@ -244,5 +268,4 @@ void RcdDaemon::supervise(std::string exe, std::string config_path, std::string 
         state_ = DaemonState::stopped;
     }
 }
-
 } // namespace rl

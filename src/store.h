@@ -23,6 +23,7 @@ struct Settings {
     bool auto_tune = true;
     bool update_existing = false;
     bool background_schedules = false;
+    int64_t history_cleared_at = 0;          // unix seconds: ignore older history entries from stale processes
     int max_parallel_jobs = 2;               // 1..8 concurrent tasks
     bool use_rc_daemon = true;               // use managed rclone rcd when compatible; CLI fallback always available
     bool use_managed_rclone = false;         // opt-in managed rclone.exe downloaded from Ajustes
@@ -51,6 +52,7 @@ struct Job {
     int64_t created = 0;
     int64_t last_run = 0;
     std::string last_status; // ok | error | ""
+    int64_t status_ms = 0;   // unix ms when last_status was last set (disambiguates equal last_run)
 };
 
 struct HistoryEntry {
@@ -102,6 +104,8 @@ struct Store {
     // Multi-process safe partial save: reloads from disk under StoreLock and updates only the given job IDs
     // (status fields + new history entries), never resurrecting deleted jobs or overwriting others' settings.
     bool save_for_jobs(const std::vector<std::string> &job_ids);
+    bool clear_history();
+    void refresh_job_run_marks(const std::vector<std::string> &exclude_ids);
     static std::string data_dir();
 
     Job *find_job(const std::string &id);
@@ -118,6 +122,7 @@ TransferOptions options_from_json(const nlohmann::json &j);
 
 std::string new_id();
 int64_t now_unix();
+int64_t now_unix_ms();
 std::string format_time(int64_t t);
 std::string format_duration(double seconds);
 

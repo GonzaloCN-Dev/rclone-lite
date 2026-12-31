@@ -280,6 +280,61 @@ int main()
     require(preview.kept == 2 && preview.excluded == 3, "filter preview counts kept and excluded files");
     fs::remove_all(root, ec);
     fs::remove_all(data, ec);
+    // Scheduled job must not claim its occurrence while all transfer slots are busy.
+    {
+        rl::Store sched_store;
+        rl::Job sj;
+        sj.id = "sched-slot-test";
+        sj.name = "Scheduled slot test";
+        const fs::path sched_src = root / L"sched_src";
+        fs::create_directories(sched_src, ec);
+        write_text(sched_src / L"sched_file.txt", "dato programado");
+        sj.source = sched_src.string();
+        const std::string sched_dst = (root / L"sched_dst").string();
+        sj.destinations = { sched_dst };
+        sj.schedule.enabled = true;
+        sj.schedule.kind = "interval";
+        sj.schedule.interval_minutes = 60;
+        sj.schedule.last_run = rl::now_unix() - 7200;
+        sj.last_run = sj.schedule.last_run;
+        sched_store.jobs.push_back(sj);
+        sched_store.settings.max_parallel_jobs = 1;
+        require(sched_store.save(), "seed scheduled job store");
+
+        std::atomic<bool> release_slot{ false }, has_slot{ false };
+        std::thread holder([&] {
+            auto l = rl::acquire_named_mutex(L"Local\\RcloneLiteSlot1", 1000);
+            has_slot = l.has_value();
+            while (!release_slot.load())
+                Sleep(10);
+        });
+        const auto t_wait = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!has_slot.load() && std::chrono::steady_clock::now() < t_wait)
+            Sleep(10);
+        require(has_slot.load(), "holder thread acquired Slot1");
+
+        rl::run_due_jobs(sched_store, rclone, rl::now_unix(), nullptr, 250);
+        release_slot = true;
+        holder.join();
+
+        rl::Store disk_check;
+        disk_check.load();
+        bool unchanged = false;
+        for (const auto &j : disk_check.jobs)
+            if (j.id == "sched-slot-test")
+                unchanged = (j.schedule.last_run == sj.schedule.last_run && j.last_run == sj.last_run);
+        require(unchanged && !fs::exists(sched_dst),
+                "busy transfer slots do not consume scheduled occurrence's last_run");
+
+        // Once slot is free, the same still-due schedule runs and persists its last_run.
+        rl::Store run_store;
+        run_store.load();
+        run_store.settings.max_parallel_jobs = 1;
+        require(rl::run_due_jobs(run_store, rclone, rl::now_unix(), nullptr, 5000) == 0,
+                "due job executes once slot becomes available");
+        require(fs::exists(fs::path(sched_dst) / L"sched_file.txt"), "scheduled job copied files after slot freed");
+    }
+
     run_rc_live_tests(exe);
     std::cout << "Real-rclone integration tests passed.\n";
     return 0;

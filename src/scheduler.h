@@ -40,7 +40,8 @@ BackgroundTask query_background_task(const std::string &task_name = "Rclone Lite
 
 // Runs jobs due at `now`, persists their status and history, and returns the number of failures.
 // ailed (optional) receives the jobs that failed in this run.
-int run_due_jobs(Store &store, Rclone &rclone, int64_t now, std::vector<BackgroundFailure> *failed = nullptr);
+int run_due_jobs(Store &store, Rclone &rclone, int64_t now, std::vector<BackgroundFailure> *failed = nullptr,
+                 int slot_wait_ms = 120000);
 
 // Entry point used by the Task Scheduler's --run-due-jobs command line.
 int run_scheduled_jobs_headless();

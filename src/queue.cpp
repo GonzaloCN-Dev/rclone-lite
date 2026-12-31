@@ -39,7 +39,7 @@ void QueueScheduler::enqueue(QueueEntry e)
     for (auto &existing : items_)
         if (existing.id == e.id) {
             existing.priority = e.priority;
-            existing.conflict_key = std::move(e.conflict_key);
+            existing.conflict_keys = std::move(e.conflict_keys);
             return;
         }
     e.seq = next_seq_++;
@@ -88,25 +88,31 @@ std::vector<std::string> QueueScheduler::select_dispatchable(int max_running) co
 
     std::vector<std::string> used_keys;
     for (const auto &r : running_)
-        if (!r.conflict_key.empty())
-            used_keys.push_back(r.conflict_key);
+        for (const auto &k : r.conflict_keys)
+            if (!k.empty())
+                used_keys.push_back(k);
 
     for (const QueueEntry *e : sorted_items(items_)) {
         if (static_cast<int>(result.size()) >= room)
             break;
         bool conflict = false;
-        if (!e->conflict_key.empty()) {
-            for (const auto &k : used_keys)
-                if (keys_conflict(e->conflict_key, k)) {
+        for (const auto &ck : e->conflict_keys) {
+            if (ck.empty())
+                continue;
+            for (const auto &uk : used_keys)
+                if (keys_conflict(ck, uk)) {
                     conflict = true;
                     break;
                 }
+            if (conflict)
+                break;
         }
         if (conflict)
             continue;
         result.push_back(e->id);
-        if (!e->conflict_key.empty())
-            used_keys.push_back(e->conflict_key);
+        for (const auto &ck : e->conflict_keys)
+            if (!ck.empty())
+                used_keys.push_back(ck);
     }
     return result;
 }

@@ -152,5 +152,114 @@ void run_store_mp_tests()
         test_require(fresh.find_job("J2") == nullptr, "save_for_jobs never resurrects a job deleted by another process");
     }
 
+    {
+        // clear_history persists empty list and blocks stale in-memory histories from resurrecting old entries.
+        Store seed;
+        Job j; j.id = "JC"; j.name = "ClearJob"; j.source = "A"; j.destinations = { "B" };
+        seed.jobs = { j };
+        HistoryEntry old_h;
+        old_h.time = now_unix() - 3600; old_h.job = "ClearJob"; old_h.destination = "B"; old_h.status = "ok";
+        seed.add_history(old_h);
+        HistoryEntry secret_h = old_h;
+        secret_h.time -= 10; secret_h.error = "https://user:SecretoPass@host/ruta";
+        seed.add_history(secret_h);
+        test_require(seed.save(), "history clear seed save");
+        {
+            std::string raw_hist;
+            std::ifstream hf(fs::path(Store::data_dir()) / L"history.json", std::ios::binary);
+            std::stringstream ss; ss << hf.rdbuf(); raw_hist = ss.str();
+            test_require(raw_hist.find("SecretoPass") == std::string::npos,
+                         "history.json on disk never stores unredacted URL credentials");
+        }
+
+        Store stale_holder;
+        stale_holder.load(); // holds old history in memory like a long-lived background process
+
+        Store clearer;
+        clearer.load();
+        test_require(clearer.clear_history(), "clear_history writes empty history to disk");
+        {
+            Store after;
+            after.load();
+            test_require(after.history.empty(), "history is empty on disk after clear_history");
+        }
+        // Stale holder finishes another task later and saves (with empty job_ids it still merges its history).
+        HistoryEntry fresh_h;
+        fresh_h.time = now_unix() + 2; fresh_h.job = "ClearJob"; fresh_h.destination = "B"; fresh_h.status = "ok";
+        stale_holder.add_history(fresh_h);
+        test_require(stale_holder.save_for_jobs({}), "stale process partial save succeeds");
+        Store after2;
+        after2.load();
+        int old_present = 0, new_present = 0;
+        for (const auto &h : after2.history) {
+            if (h.time <= now_unix() - 100) ++old_present;
+            if (h.time >= now_unix()) ++new_present;
+        }
+        test_require(old_present == 0 && new_present == 1,
+                     "stale process does not resurrect cleared history entries but keeps its new result");
+    }
+
+    {
+        // Equal last_run: disk status written later via save_for_jobs must survive an unrelated GUI save().
+        Store s1;
+        Store gui_early; gui_early.load();
+        s1.load();
+        Job *j = s1.jobs.empty() ? nullptr : &s1.jobs.front();
+        test_require(j != nullptr, "job exists for equal last_run merge test");
+        const std::string jid = j->id;
+        j->last_run = 7777; j->schedule.last_run = 7777; j->last_status = ""; j->status_ms = 7777000;
+        test_require(s1.save_for_jobs({ jid }), "headless claim save succeeds");
+
+        Store gui_stale;
+        gui_stale.load(); // reads claimed state (last_status = "")
+        s1.load();
+        s1.find_job(jid)->last_status = "error";
+        test_require(s1.save_for_jobs({ jid }), "headless completion status save succeeds");
+
+        gui_stale.save(); // unrelated GUI save must not clobber headless error status
+        Store fresh;
+        fresh.load();
+        test_require(fresh.find_job(jid)->last_status == "error",
+                     "GUI save() preserves newer disk last_status when last_run is equal");
+
+        // Non-empty -> non-empty status transition (error -> ok) with same last_run via status_ms.
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        s1.find_job(jid)->last_status = "ok";
+        test_require(s1.save_for_jobs({ jid }), "second status save succeeds");
+        gui_stale.save();
+        Store fresh2;
+        fresh2.load();
+        test_require(fresh2.find_job(jid)->last_status == "ok",
+                     "newer status_ms wins non-empty vs non-empty transition at equal last_run");
+
+        // refresh_job_run_marks updates schedule marks from disk except excluded running ids.
+        test_require(gui_stale.find_job(jid)->schedule.last_run != 8888, "precondition old schedule mark");
+        s1.find_job(jid)->schedule.last_run = 8888; s1.find_job(jid)->last_run = 8888;
+        s1.save_for_jobs({ jid });
+        gui_stale.refresh_job_run_marks({ jid });
+        test_require(gui_stale.find_job(jid)->schedule.last_run != 8888,
+                     "refresh_job_run_marks leaves locally running excluded job untouched");
+        gui_stale.refresh_job_run_marks({});
+        test_require(gui_stale.find_job(jid)->schedule.last_run == 8888,
+                     "refresh_job_run_marks syncs non-excluded schedule marks from disk");
+    }
+
+    {
+        // Refuse to overwrite an existing jobs.json with [] when fresh read fails.
+        Store mem;
+        mem.load();
+        const fs::path jobs_file = fs::path(Store::data_dir()) / L"jobs.json";
+        {
+            std::ofstream bad(jobs_file, std::ios::binary | std::ios::trunc);
+            bad << "{not json at all";
+        }
+        const bool ok = mem.save_for_jobs({ "whatever" });
+        std::string content;
+        std::ifstream rf(jobs_file, std::ios::binary);
+        std::stringstream ss; ss << rf.rdbuf(); content = ss.str();
+        test_require(!ok && content == "{not json at all",
+                     "save_for_jobs aborts instead of overwriting unreadable jobs.json with []");
+    }
+
     fs::remove_all(base, ec);
 }

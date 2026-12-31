@@ -12,10 +12,10 @@ void run_queue_tests()
 
     {
         QueueScheduler qs;
-        qs.enqueue({ "t1", kPrioManual, "a", 0 });
-        qs.enqueue({ "t2", kPrioManual, "b", 0 });
-        qs.enqueue({ "t3", kPrioManual, "c", 0 });
-        qs.enqueue({ "t4", kPrioManual, "d", 0 });
+        qs.enqueue({ "t1", kPrioManual, { "a" }, 0 });
+        qs.enqueue({ "t2", kPrioManual, { "b" }, 0 });
+        qs.enqueue({ "t3", kPrioManual, { "c" }, 0 });
+        qs.enqueue({ "t4", kPrioManual, { "d" }, 0 });
         auto sel = qs.select_dispatchable(2);
         test_require(sel.size() == 2 && sel[0] == "t1" && sel[1] == "t2",
                      "FIFO order respected up to max_running=2");
@@ -24,9 +24,9 @@ void run_queue_tests()
 
     {
         QueueScheduler qs;
-        qs.enqueue({ "low", kPrioLow, "l", 0 });
-        qs.enqueue({ "sched", kPrioScheduled, "s", 0 });
-        qs.enqueue({ "high", kPrioManual, "h", 0 });
+        qs.enqueue({ "low", kPrioLow, { "l" }, 0 });
+        qs.enqueue({ "sched", kPrioScheduled, { "s" }, 0 });
+        qs.enqueue({ "high", kPrioManual, { "h" }, 0 });
         auto sel = qs.select_dispatchable(1);
         test_require(sel.size() == 1 && sel[0] == "high", "higher priority jumps queue over earlier low-priority");
         auto all = qs.pending_ids();
@@ -42,11 +42,11 @@ void run_queue_tests()
 
     {
         QueueScheduler qs;
-        qs.set_running({ { "r1", "gdrive:docs" } });
-        qs.enqueue({ "sub", kPrioManual, QueueScheduler::conflict_key_for("gdrive:docs/subcarpeta/"), 0 });
-        qs.enqueue({ "exact", kPrioManual, QueueScheduler::conflict_key_for("gdrive:docs"), 0 });
-        qs.enqueue({ "other", kPrioManual, QueueScheduler::conflict_key_for("gdrive:otros"), 0 });
-        qs.enqueue({ "drive_other", kPrioManual, QueueScheduler::conflict_key_for("gdrive2:docs"), 0 });
+        qs.set_running({ { "r1", { "gdrive:docs" } } });
+        qs.enqueue({ "sub", kPrioManual, { QueueScheduler::conflict_key_for("gdrive:docs/subcarpeta/") }, 0 });
+        qs.enqueue({ "exact", kPrioManual, { QueueScheduler::conflict_key_for("gdrive:docs") }, 0 });
+        qs.enqueue({ "other", kPrioManual, { QueueScheduler::conflict_key_for("gdrive:otros") }, 0 });
+        qs.enqueue({ "drive_other", kPrioManual, { QueueScheduler::conflict_key_for("gdrive2:docs") }, 0 });
         auto sel = qs.select_dispatchable(10);
         test_require(sel.size() == 2 && sel[0] == "other" && sel[1] == "drive_other",
                      "destination prefix collisions with running tasks are held back");
@@ -54,9 +54,9 @@ void run_queue_tests()
 
     {
         QueueScheduler qs;
-        qs.enqueue({ "a", kPrioManual, QueueScheduler::conflict_key_for("drive:root"), 0 });
-        qs.enqueue({ "a_sub", kPrioManual, QueueScheduler::conflict_key_for("drive:root/child"), 0 });
-        qs.enqueue({ "b", kPrioManual, QueueScheduler::conflict_key_for("drive:root2"), 0 });
+        qs.enqueue({ "a", kPrioManual, { QueueScheduler::conflict_key_for("drive:root") }, 0 });
+        qs.enqueue({ "a_sub", kPrioManual, { QueueScheduler::conflict_key_for("drive:root/child") }, 0 });
+        qs.enqueue({ "b", kPrioManual, { QueueScheduler::conflict_key_for("drive:root2") }, 0 });
         auto sel = qs.select_dispatchable(10);
         test_require(sel.size() == 2 && sel[0] == "a" && sel[1] == "b",
                      "pending tasks colliding with an earlier pick in the same batch are not both chosen");
@@ -73,17 +73,38 @@ void run_queue_tests()
 
         qs.remove("b");
         qs.remove("a");
-        qs.enqueue({ "a", kPrioManual, "x", 0 });
+        qs.enqueue({ "a", kPrioManual, { "x" }, 0 });
         auto ids = qs.pending_ids();
         test_require(ids.size() == 2, "remove and re-enqueue keeps unique entries without ghost duplicates");
     }
 
     {
         QueueScheduler qs;
-        qs.enqueue({ "dup", kPrioLow, "k1", 0 });
-        qs.enqueue({ "dup", kPrioManual, "k2", 0 });
+        qs.enqueue({ "dup", kPrioLow, { "k1" }, 0 });
+        qs.enqueue({ "dup", kPrioManual, { "k2" }, 0 });
         test_require(qs.size() == 1 && qs.pending_ids()[0] == "dup", "enqueueing same id twice replaces instead of duplicating");
         qs.clear();
         test_require(qs.size() == 0, "clear empties scheduler");
+    }
+
+    {
+        // Multi-destination Task A touches D1 and D2: pending Task B targeting D2 (or a subfolder) must wait.
+        QueueScheduler qs;
+        qs.set_running({ { "A", { QueueScheduler::conflict_key_for("drive:D1"),
+                                   QueueScheduler::conflict_key_for("drive:D2") } } });
+        qs.enqueue({ "B_on_D2", kPrioManual, { QueueScheduler::conflict_key_for("drive:D2/sub") } });
+        qs.enqueue({ "B_on_D3", kPrioManual, { QueueScheduler::conflict_key_for("drive:D3") } });
+        auto sel = qs.select_dispatchable(4);
+        test_require(sel.size() == 1 && sel[0] == "B_on_D3",
+                     "running multi-destination task blocks pending tasks touching any of its destinations");
+
+        // Same-batch: two pending tasks whose SECOND keys overlap only one runs.
+        qs.set_running({});
+        qs.clear();
+        qs.enqueue({ "M1", kPrioManual, { QueueScheduler::conflict_key_for("drive:X"), QueueScheduler::conflict_key_for("drive:Y") } });
+        qs.enqueue({ "M2", kPrioManual, { QueueScheduler::conflict_key_for("drive:Y/sub") } });
+        auto sel2 = qs.select_dispatchable(4);
+        test_require(sel2.size() == 1 && sel2[0] == "M1",
+                     "same-batch collision on non-first conflict key prevents concurrent dispatch");
     }
 }

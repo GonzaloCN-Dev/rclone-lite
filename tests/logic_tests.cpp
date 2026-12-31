@@ -27,8 +27,27 @@ void require(bool condition, const char *message)
 
 } // namespace
 
-int main()
+int main(int argc, char **argv)
 {
+    if (argc > 1 && std::strcmp(argv[1], "--spawn-grandchild-holder") == 0) {
+        STARTUPINFOW si {};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+        si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+        PROCESS_INFORMATION pi {};
+        std::wstring cmd = L"powershell.exe -NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 8\"";
+        if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        const char msg[] = "parent done\n";
+        DWORD wrote = 0;
+        WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), msg, sizeof(msg) - 1, &wrote, nullptr);
+        return 0; // exits now; grandchild still holds out_w for ~8 seconds
+    }
+
     using namespace rl;
 
     require(should_warn_before_exit(1), "active transfers trigger an exit warning");

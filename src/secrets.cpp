@@ -48,7 +48,7 @@ size_t skip_value_end(const std::string &s, size_t i)
 {
     while (i < s.size()) {
         const char c = s[i];
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',' || c == ';' || c == '&' || c == '}' || c == '"')
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '&' || c == '"' || c == '\'')
             break;
         ++i;
     }
@@ -143,16 +143,24 @@ std::string redact_secrets(const std::string &s)
             (ci_prefix_at(s, i, "https://") || ci_prefix_at(s, i, "http://") || ci_prefix_at(s, i, "ftp://") ||
              ci_prefix_at(s, i, "sftp://"))) {
             const size_t sep = s.find("://", i);
-            const size_t at = s.find('@', sep + 3);
             size_t scan = sep + 3;
-            while (scan < s.size() && scan < at && s[scan] != '/' && s[scan] != ' ' && s[scan] != '\t' &&
-                   s[scan] != '\r' && s[scan] != '\n')
+            while (scan < s.size()) {
+                const char c = s[scan];
+                if (c == '@' || c == '/' || c == '?' || c == '#' || c == ' ' || c == '\t' || c == '\r' ||
+                    c == '\n' || c == '"' || c == '\'' || c == '<' || c == '>')
+                    break;
                 ++scan;
-            if (at != std::string::npos && scan == at) {
+            }
+            if (scan < s.size() && s[scan] == '@') {
                 out.append(s, i, sep + 3 - i);
                 out += marker;
                 out.push_back('@');
-                i = at + 1;
+                i = scan + 1;
+                continue;
+            }
+            if (scan > i) {
+                out.append(s, i, scan - i);
+                i = scan;
                 continue;
             }
         }
@@ -219,8 +227,26 @@ std::string redact_secrets(const std::string &s)
                     continue;
                 }
                 out.append(s, i, p - i);
-                out += marker;
-                i = skip_value_end(s, p);
+                if (p < s.size() && (s[p] == '"' || s[p] == '\'')) {
+                    const char quote = s[p];
+                    out.push_back(quote);
+                    ++p;
+                    while (p < s.size() && s[p] != quote && s[p] != '\n') {
+                        if (s[p] == '\\' && quote == '"' && p + 1 < s.size())
+                            p += 2;
+                        else
+                            ++p;
+                    }
+                    out += marker;
+                    if (p < s.size() && s[p] == quote) {
+                        out.push_back(quote);
+                        ++p;
+                    }
+                    i = p;
+                } else {
+                    out += marker;
+                    i = skip_value_end(s, p);
+                }
                 matched = true;
                 break;
             }

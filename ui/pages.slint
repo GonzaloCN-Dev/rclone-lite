@@ -641,6 +641,12 @@ export component SettingsPage inherits Rectangle {
                             checked: Backend.set-use-rc-daemon;
                             toggled(v) => { Backend.set-use-rc-daemon = v; }
                         }
+                        Text {
+                            text: Backend.motor-status;
+                            font-size: 12px;
+                            color: Theme.text-dim;
+                            wrap: word-wrap;
+                        }
                         FieldLabel { text: "Archivo de configuración de rclone (.conf alternativo, opcional)"; }
                         HorizontalLayout {
                             spacing: 8px;

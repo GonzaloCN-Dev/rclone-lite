@@ -71,4 +71,13 @@ struct BackendChoice {
 BackendChoice choose_execution_backend(const TransferOptions &opt, bool rc_ready,
                                        bool drive_auto_tune_applies, bool single_file = false);
 
+// Single rate for live core/bwlimit (no timetables with commas/spaces).
+bool valid_single_bwlimit(const std::string &spec);
+
+// Blocks until the RC job is confirmed finished via job/status OR the rcd process is no longer alive.
+// Repeatedly calls job/stop until stop is accepted. Only after it returns is it safe to release destination/job locks.
+void drain_and_stop_rc_job(const RcClient &client, int64_t jobid,
+                           const std::function<bool()> &rc_process_alive,
+                           const std::function<void()> &on_tick = {}, int poll_interval_ms = 300);
+
 } // namespace rl

@@ -4,6 +4,8 @@
 #include <winhttp.h>
 
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <vector>
 
 #include "secrets.h"
@@ -175,7 +177,7 @@ bool RcClient::call_json(const std::string &endpoint, const nlohmann::json &payl
     HttpResponse r = post(endpoint, payload, timeout_ms);
     if (!r.ok || r.status < 200 || r.status >= 300) {
         auto j = nlohmann::json::parse(r.body, nullptr, false);
-        std::string msg = j.is_object() ? j.value("error", std::string()) : std::string();
+        std::string msg = j.is_object() ? redact_secrets(j.value("error", std::string())) : std::string();
         if (msg.empty())
             msg = !r.error.empty() ? r.error
                                    : "El motor RC respondió HTTP " + std::to_string(r.status) + ": " + r.body.substr(0, 200);
@@ -223,7 +225,7 @@ RcClient::JobStatus RcClient::job_status(int64_t jobid, std::string *comm_err) c
     }
     st.ok = true;
     st.finished = j.value("finished", false);
-    st.error = j.value("error", std::string());
+    st.error = redact_secrets(j.value("error", std::string()));
     st.success = st.finished && st.error.empty();
     st.execute_id = j.value("executeId", std::string());
     if (j.contains("output") && j["output"].is_object())
@@ -319,8 +321,7 @@ std::optional<nlohmann::json> rc_options_blocks(const TransferOptions &opt, std:
         result["ignore_existing"] = true;
     else if (opt.update_existing)
         result["update"] = true;
-    if (!trim_copy(opt.bwlimit).empty())
-        result["bwlimit"] = trim_copy(opt.bwlimit);
+    // Per-task bwlimit is NOT sent to RC: core/bwlimit TokenBucket is process-global, so per-task limits run on CLI.
     nlohmann::json filter_rules = nlohmann::json::array();
     size_t pos = 0;
     while (pos <= opt.filters.size()) {
@@ -356,7 +357,41 @@ BackendChoice choose_execution_backend(const TransferOptions &opt, bool rc_ready
         return { ExecBackend::cli_child, "Parámetros adicionales personalizados en modo directo." };
     if (!opt.files_from.empty())
         return { ExecBackend::cli_child, "Selección de archivos con lista en modo directo." };
+    if (!trim_copy(opt.bwlimit).empty())
+        return { ExecBackend::cli_child, "Límite de velocidad específico en modo directo." };
     return { ExecBackend::rc_async, "Motor en segundo plano (RC)." };
+}
+
+bool valid_single_bwlimit(const std::string &spec)
+{
+    if (!valid_bwlimit(spec))
+        return false;
+    return spec.find_first_of(" \t\r\n,") == std::string::npos;
+}
+
+void drain_and_stop_rc_job(const RcClient &client, int64_t jobid,
+                           const std::function<bool()> &rc_process_alive,
+                           const std::function<void()> &on_tick, int poll_interval_ms)
+{
+    bool stop_accepted = false;
+    for (int iter = 0;; ++iter) {
+        if (rc_process_alive && !rc_process_alive())
+            return; // rcd process exited: its jobs cannot continue writing.
+        std::string comm;
+        auto st = client.job_status(jobid, &comm);
+        if (st.ok && st.finished)
+            return; // job.run() has exited: partial renames and file handles are done.
+
+        if (!stop_accepted || iter % 10 == 0) {
+            OpResult r = client.stop_job(jobid);
+            if (r.ok)
+                stop_accepted = true;
+        }
+        if (on_tick)
+            on_tick();
+        if (poll_interval_ms > 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(poll_interval_ms));
+    }
 }
 
 } // namespace rl

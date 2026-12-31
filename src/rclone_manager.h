@@ -16,6 +16,8 @@ std::string resolve_rclone_choice(const std::string &manual_path, bool use_manag
 
 std::string managed_rclone_dir();
 std::string managed_rclone_exe_for(const std::string &version);
+struct Settings;
+std::string rclone_path_for_settings(const Settings &s);
 
 // Downloads pinned rclone for windows-amd64 from downloads.rclone.org over HTTPS, verifies SHA-256 from
 // SHA256SUMS, extracts with native tar.exe and installs into managed_rclone_dir()/<version>/rclone.exe.

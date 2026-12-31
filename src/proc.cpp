@@ -2,6 +2,8 @@
 
 #include <windows.h>
 
+#include <atomic>
+#include <chrono>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -236,8 +238,9 @@ ProcessResult run_process(const std::string &exe, const std::vector<std::string>
             TerminateProcess(pi.hProcess, 1);
     }
 
-    std::thread t_out([&] { pump(out_r, on_stdout, result.out); });
-    std::thread t_err([&] { pump(err_r, on_stderr, result.err); });
+    std::atomic<int> pumps_done { 0 };
+    std::thread t_out([&] { pump(out_r, on_stdout, result.out); pumps_done.fetch_add(1); });
+    std::thread t_err([&] { pump(err_r, on_stderr, result.err); pumps_done.fetch_add(1); });
 
     bool timed_out = false;
     if (options.timeout_ms > 0) {
@@ -249,11 +252,26 @@ ProcessResult run_process(const std::string &exe, const std::vector<std::string>
             if (GetTickCount64() >= deadline) {
                 timed_out = true;
                 TerminateProcess(pi.hProcess, 1);
+                CancelIoEx(out_r, nullptr);
+                CancelIoEx(err_r, nullptr);
                 break;
             }
         }
     } else {
         WaitForSingleObject(pi.hProcess, INFINITE);
+    }
+
+    // Even after child exit (or timeout), grandchildren may still hold pipe write ends open:
+    // bound the wait for readers and cancel pending pipe reads so join() can never hang.
+    const ULONGLONG drain_until = GetTickCount64() + (timed_out ? 300 : 1500);
+    while (pumps_done.load() < 2 && GetTickCount64() < drain_until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    if (pumps_done.load() < 2) {
+        for (int attempt = 0; attempt < 3 && pumps_done.load() < 2; ++attempt) {
+            CancelIoEx(out_r, nullptr);
+            CancelIoEx(err_r, nullptr);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
     }
 
     t_out.join();

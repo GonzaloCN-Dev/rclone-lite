@@ -1,10 +1,12 @@
 #include "scheduler.h"
+#include "rclone_manager.h"
 #include "secrets.h"
 #include "slots.h"
 
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -68,24 +70,34 @@ fs::path retry_path()
 
 bool write_file_atomic(const fs::path &path, const std::string &text)
 {
+    static std::atomic<unsigned long long> seq { 1 };
     fs::path tmp = path;
-    tmp += L".tmp";
+    tmp += L"." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(seq.fetch_add(1)) + L".tmp";
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
         f << text;
-        if (!f)
+        f.flush();
+        if (!f) {
+            std::error_code ec;
+            fs::remove(tmp, ec);
             return false;
+        }
     }
-    std::error_code ec;
-    fs::rename(tmp, path, ec);
-    if (ec) {
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::error_code ec;
         fs::remove(tmp, ec);
         return false;
     }
     return true;
 }
 
-int run_due_jobs_unlocked(Store &store, Rclone &rclone, int64_t now, std::vector<BackgroundFailure> *failed)
+std::optional<NamedMutexLock> bg_fail_lock()
+{
+    return acquire_named_mutex(L"Local\\RcloneLiteBgFailLock", 3000);
+}
+
+int run_due_jobs_unlocked(Store &store, Rclone &rclone, int64_t now, std::vector<BackgroundFailure> *failed,
+                          int slot_wait_ms)
 {
     int failures = 0;
     BackgroundRun run;
@@ -96,6 +108,12 @@ int run_due_jobs_unlocked(Store &store, Rclone &rclone, int64_t now, std::vector
         auto job_lock = acquire_named_mutex(job_run_mutex_name(job.id), 0);
         if (!job_lock)
             continue;
+        // Acquire a transfer slot BEFORE claiming last_run: if slots stay busy, the job remains due for the next tick.
+        auto slot_lease = acquire_transfer_slot(store.settings.max_parallel_jobs, slot_wait_ms, nullptr);
+        if (!slot_lease) {
+            plat::log_error("Trabajo programado «" + job.name + "» pospuesto: huecos de transferencia ocupados. Sigue pendiente para el próximo ciclo.");
+            continue;
+        }
         ++run.jobs;
 
         // Claim this occurrence before starting work, so a second minute tick cannot duplicate it.
@@ -106,13 +124,6 @@ int run_due_jobs_unlocked(Store &store, Rclone &rclone, int64_t now, std::vector
             ++failures;
             plat::log_error("No se pudo guardar antes del trabajo programado «" + job.name + "»: " +
                             store.save_error);
-            continue;
-        }
-
-        auto slot_lease = acquire_transfer_slot(store.settings.max_parallel_jobs, 600 * 1000, nullptr);
-        if (!slot_lease) {
-            ++failures;
-            plat::log_error("No se obtuvo hueco de transferencia para el trabajo programado «" + job.name + "».");
             continue;
         }
 
@@ -235,31 +246,46 @@ std::vector<BackgroundFailure> load_background_failures()
     return out;
 }
 
-void save_background_failures(const std::vector<BackgroundFailure> &failures)
+void save_background_failures_unlocked(const std::vector<BackgroundFailure> &failures)
 {
     if (failures.empty()) {
-        clear_background_failures();
+        std::error_code ec;
+        fs::remove(failures_path(), ec);
         return;
     }
     nlohmann::json arr = nlohmann::json::array();
     for (const auto &b : failures)
-        arr.push_back({ { "job_id", b.job_id }, { "name", b.name }, { "error", b.error }, { "time", b.time } });
+        arr.push_back({ { "job_id", b.job_id }, { "name", b.name }, { "error", redact_secrets(b.error) }, { "time", b.time } });
     write_file_atomic(failures_path(), arr.dump(2, ' ', false, nlohmann::json::error_handler_t::replace));
+}
+
+void save_background_failures(const std::vector<BackgroundFailure> &failures)
+{
+    auto lock = bg_fail_lock();
+    if (!lock)
+        return;
+    save_background_failures_unlocked(failures);
 }
 
 void clear_background_failures()
 {
+    auto lock = bg_fail_lock();
+    if (!lock)
+        return;
     std::error_code ec;
     fs::remove(failures_path(), ec);
 }
 
 void clear_background_failure(const std::string &job_id)
 {
+    auto lock = bg_fail_lock();
+    if (!lock)
+        return;
     auto all = load_background_failures();
     const auto before = all.size();
     std::erase_if(all, [&](const BackgroundFailure &b) { return b.job_id == job_id; });
     if (all.size() != before)
-        save_background_failures(all);
+        save_background_failures_unlocked(all);
 }
 
 bool parse_retry_uri(const std::string &uri, std::string &job_id)
@@ -462,7 +488,7 @@ OpResult configure_background_task(const std::string &exe, bool enabled, const s
     return { true, "" };
 }
 
-int run_due_jobs(Store &store, Rclone &rclone, int64_t now, std::vector<BackgroundFailure> *failed)
+int run_due_jobs(Store &store, Rclone &rclone, int64_t now, std::vector<BackgroundFailure> *failed, int slot_wait_ms)
 {
     HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Local\\RcloneLiteBackgroundScheduledJobs");
     if (!mutex)
@@ -472,7 +498,7 @@ int run_due_jobs(Store &store, Rclone &rclone, int64_t now, std::vector<Backgrou
         CloseHandle(mutex);
         return wait == WAIT_TIMEOUT ? 0 : 1;
     }
-    const int failures = run_due_jobs_unlocked(store, rclone, now, failed);
+    const int failures = run_due_jobs_unlocked(store, rclone, now, failed, slot_wait_ms);
     ReleaseMutex(mutex);
     CloseHandle(mutex);
     return failures;
@@ -492,10 +518,7 @@ int run_scheduled_jobs_headless()
     }
 
     Rclone rclone;
-    if (!store.settings.rclone_path.empty())
-        rclone.set_executable(store.settings.rclone_path);
-    else
-        rclone.set_executable(Rclone::auto_detect());
+    rclone.set_executable(rclone_path_for_settings(store.settings));
     if (!rclone.available()) {
         plat::log_error("No se encontró rclone para ejecutar los trabajos programados.");
         return 2;

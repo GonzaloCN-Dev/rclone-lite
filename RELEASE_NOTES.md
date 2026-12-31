@@ -12,7 +12,7 @@
 
 ## Límites
 
-- Para proteger exactamente lo que ya hacía la app, las **simulaciones (vista previa)**, la **sincronización bidireccional**, los ficheros sueltos, las selecciones con listas de archivos, los parámetros extra personalizados y las transferencias con **Google Drive optimizado** se ejecutan en modo directo (proceso `rclone` independiente), aunque también pueden correr en paralelo entre ellas.
+- Para proteger exactamente lo que ya hacía la app, las **simulaciones (vista previa)**, la **sincronización bidireccional**, los ficheros sueltos, las selecciones con listas de archivos, las tareas con **límite de velocidad propio**, los parámetros extra personalizados y las transferencias con **Google Drive optimizado** se ejecutan en modo directo (proceso `rclone` independiente), aunque también pueden correr en paralelo entre ellas.
 - El límite de velocidad **en vivo** aplica a las tareas que corren dentro del motor en segundo plano (`rcd`), no a las que corren en procesos CLI independientes; estas conservan el límite que tenían al iniciarse.
 - Un archivo de configuración `rclone.conf` alternativo es un ajuste global de la app y solo se cambia cuando no hay transferencias ni montajes activos. Los trabajos guardados que usen nombres de remotos inexistentes en ese `.conf` fallarán hasta que esos remotos existan.
 - La contraseña del `.conf` cifrado solo se guarda para trabajos en segundo plano si activas explícitamente la casilla correspondiente en Ajustes. Si olvidas la contraseña de un `.conf` cifrado no hay forma de recuperarlo.

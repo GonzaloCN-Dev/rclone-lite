@@ -76,7 +76,8 @@ std::string download_https(const std::string &url,
         if (!WinHttpQueryHeaders(req.h, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX, loc, &ls,
                                  WINHTTP_NO_HEADER_INDEX))
             return "Redirección de descarga sin destino válido.";
-        std::string next = rl::wide_to_utf8(std::wstring(loc, ls));
+        loc[2047] = L'\0'; // ls is byte count from WinHttpQueryHeaders; use NUL-terminated string safely
+        std::string next = rl::wide_to_utf8(std::wstring(loc));
         if (next.rfind("https://downloads.rclone.org/", 0) != 0)
             return "Redirección de descarga fuera del dominio oficial de rclone.";
         return download_https(next, sink, on_length, depth + 1);
@@ -102,6 +103,22 @@ std::string download_https(const std::string &url,
             return "Descarga cancelada.";
     }
     return "";
+}
+
+void write_marker(const std::string &exe_path, const std::string &zip_hash)
+{
+    std::ofstream f(fs::path(widen(exe_path + ".zipsha256")), std::ios::binary | std::ios::trunc);
+    if (f)
+        f << zip_hash;
+}
+
+bool plat_read(const fs::path &p, std::string &out)
+{
+    std::ifstream f(p, std::ios::binary);
+    if (!f)
+        return false;
+    out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    return true;
 }
 
 bool is_hex64(const std::string &s)
@@ -200,6 +217,14 @@ std::string managed_rclone_exe_for(const std::string &version)
     return managed_rclone_dir() + "\\" + wide_to_utf8(widen(version)) + "\\rclone.exe";
 }
 
+std::string rclone_path_for_settings(const Settings &s)
+{
+    const std::string managed = managed_rclone_exe_for(s.rclone_managed_version);
+    std::error_code ec;
+    const bool exists = !managed.empty() && fs::exists(fs::path(widen(managed)), ec);
+    return resolve_rclone_choice(s.rclone_path, s.use_managed_rclone, managed, exists, Rclone::auto_detect());
+}
+
 OpResult install_managed_rclone(const std::string &version,
                                 const std::function<void(int64_t, int64_t)> &progress,
                                 std::string &installed_exe_out)
@@ -228,11 +253,19 @@ OpResult install_managed_rclone(const std::string &version,
     if (expected.empty())
         return { false, "No se encontró la suma SHA-256 oficial para " + zip_name };
 
-    if (!sha256_file_hex(target_exe).empty() && to_lower(sha256_file_hex(target_exe)) == expected) {
-        installed_exe_out = target_exe;
-        if (progress)
-            progress(1, 1);
-        return { true, {} };
+    // Marker stores the verified ZIP hash next to the extracted binary so repeat clicks skip re-downloading 80 MB.
+    const fs::path marker_path = fs::path(widen(target_exe + ".zipsha256"));
+    {
+        std::error_code ec;
+        if (fs::exists(marker_path, ec) && fs::exists(fs::path(widen(target_exe)), ec)) {
+            std::string marker;
+            if (plat_read(marker_path, marker) && to_lower(marker) == expected) {
+                installed_exe_out = target_exe;
+                if (progress)
+                    progress(1, 1);
+                return { true, {} };
+            }
+        }
     }
 
     const fs::path tmp = fs::temp_directory_path() / ("rclone-lite-dl-" + random_hex(6));
@@ -269,11 +302,16 @@ OpResult install_managed_rclone(const std::string &version,
     if (actual.empty() || !constant_time_equals(actual, expected))
         return { false, "La verificación SHA-256 del paquete de rclone falló. No se ha instalado." };
 
-    std::string tar = "tar.exe";
+    std::string tar = "C:\\Windows\\System32\\tar.exe";
     {
-        fs::path sys_tar = fs::path(L"C:\\Windows\\System32\\tar.exe");
-        if (fs::exists(sys_tar))
-            tar = wide_to_utf8(sys_tar.wstring());
+        wchar_t sysdir[MAX_PATH] = {};
+        UINT n = GetSystemDirectoryW(sysdir, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) {
+            fs::path candidate = fs::path(std::wstring(sysdir, n)) / L"tar.exe";
+            std::error_code ec;
+            if (fs::exists(candidate, ec))
+                tar = wide_to_utf8(candidate.wstring());
+        }
     }
     RunProcessOptions ropts;
     ropts.timeout_ms = 120000;
@@ -296,6 +334,7 @@ OpResult install_managed_rclone(const std::string &version,
         return { false, "No se pudo guardar rclone gestionado (puede estar en uso por otra transferencia)." };
     }
 
+    write_marker(target_exe, expected);
     installed_exe_out = target_exe;
     if (progress)
         progress(1, 1);

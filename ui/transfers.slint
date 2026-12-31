@@ -135,7 +135,31 @@ export component TransferPanel inherits Rectangle {
                     active: Backend.bottom-tab == 2;
                     clicked => { Backend.bottom-tab = 2; Backend.bottom-open = true; }
                 }
-                Rectangle { horizontal-stretch: 1; }
+Rectangle { horizontal-stretch: 1; }
+                if Backend.bottom-tab == 0: Text {
+                    text: "Límite en vivo:";
+                    font-size: 11px;
+                    color: Theme.text-faint;
+                    vertical-alignment: center;
+                }
+                if Backend.bottom-tab == 0: Rectangle {
+                    width: 86px;
+                    height: 26px;
+                    TextField {
+                        width: parent.width;
+                        height: parent.height;
+                        value: Backend.rc-bwlimit-input;
+                        placeholder: "2M / vacío";
+                        edited(v) => { Backend.rc-bwlimit-input = v; }
+                    }
+                }
+                if Backend.bottom-tab == 0: Btn {
+                    height: 28px;
+                    compact: true;
+                    text: "Aplicar";
+                    kind: "ghost";
+                    clicked => { Backend.apply-rc-bwlimit(); }
+                }
                 if Backend.total-speed != "": Text {
                     text: Backend.total-speed;
                     font-size: 12px;
@@ -250,42 +274,8 @@ export component TransferPanel inherits Rectangle {
                         }
                     }
                   }
-                  VerticalLayout {
-                      width: 280px;
-                      spacing: 8px;
-                      SpeedChart { }
-                      Rectangle {
-                          background: Theme.surface2;
-                          border-radius: 8px;
-                          VerticalLayout {
-                              padding: 10px;
-                              spacing: 6px;
-                              Text {
-                                  text: Backend.motor-status;
-                                  font-size: 11px;
-                                  color: Theme.text-dim;
-                                  wrap: word-wrap;
-                              }
-                              Text {
-                                  text: "Límite de velocidad en vivo (motor RC)";
-                                  font-size: 10px;
-                                  color: Theme.text-faint;
-                              }
-                              HorizontalLayout {
-                                  spacing: 6px;
-                                  TextField {
-                                      value: Backend.rc-bwlimit-input;
-                                      placeholder: "2M, 512k o vacío";
-                                      edited(t) => { Backend.rc-bwlimit-input = t; }
-                                  }
-                                  Btn {
-                                      text: "Aplicar";
-                                      compact: true;
-                                      clicked => { Backend.apply-rc-bwlimit(); }
-                                  }
-                              }
-                          }
-                      }
+                  SpeedChart {
+                      width: 260px;
                   }
                 }
             }

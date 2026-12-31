@@ -156,7 +156,7 @@ struct Task {
     bool auth_noted = false;
     int64_t bytes = 0, total = 0, files = 0;
     bool queued = false;
-    std::string conflict_key;
+    std::vector<std::string> conflict_keys;
     std::vector<Step> saved_steps; // without temp files; used to restore the queue after a restart
     std::function<void()> retry;
     std::shared_ptr<PlanCollector> plan;
@@ -396,6 +396,9 @@ private:
     RcdDaemon daemon_;
     std::string session_config_pass_;
     bool managed_dl_busy_ = false;
+    std::string daemon_signature_;
+    bool daemon_signature_valid_ = false;
+    bool pending_daemon_apply_ = false;
     std::map<std::string, std::function<void()>> retry_actions_;
     std::shared_ptr<PlanCollector> last_plan_;
     std::shared_ptr<slint::VectorModel<PlanRow>> plan_rows_ = std::make_shared<slint::VectorModel<PlanRow>>();
@@ -488,8 +491,9 @@ void Controller::ask(const std::string &title, const std::string &text, const st
     B().set_dialog(S("input"));
 }
 
-void Controller::add_log(const std::string &level, const std::string &msg)
+void Controller::add_log(const std::string &level, const std::string &msg_raw)
 {
+    const std::string msg = redact_secrets(msg_raw);
     std::string lv = level == "error" ? "ERROR" : level == "warning" ? "WARN" : level == "debug" ? "DEBUG" : "INFO";
     if (lv == "DEBUG")
         return;
@@ -584,11 +588,7 @@ void Controller::reauth_remote_named(const std::string &name)
 
 std::string Controller::effective_exe_path() const
 {
-    const std::string managed = managed_rclone_exe_for(store_.settings.rclone_managed_version);
-    std::error_code ec;
-    const bool exists = !managed.empty() && std::filesystem::exists(std::filesystem::path(utf8_to_wide(managed)), ec);
-    return resolve_rclone_choice(store_.settings.rclone_path, store_.settings.use_managed_rclone,
-                                 managed, exists, Rclone::auto_detect());
+    return rclone_path_for_settings(store_.settings);
 }
 
 void Controller::refresh_managed_rclone_status()
@@ -736,7 +736,25 @@ void Controller::apply_rc_config_settings()
             pass = *p;
     }
     rc_.set_config_pass(pass);
-    if (store_.settings.use_rc_daemon && rc_.available())
+
+    const bool want_daemon = store_.settings.use_rc_daemon && rc_.available();
+    const std::string sig = (want_daemon ? "1\n" : "0\n") + rc_.executable() + "\n" +
+                            store_.settings.rclone_config_path + "\n" + pass;
+
+    // Never restart the daemon merely because unrelated settings (theme, parallelism...) were saved.
+    if (daemon_signature_valid_ && daemon_signature_ == sig && daemon_.state() != DaemonState::stopped)
+        return; // already running with identical config (or intentionally failed -> keep CLI fallback)
+
+    // Never kill a daemon that is still serving active tasks: defer until the queue drains.
+    if (!tasks_.empty() && (daemon_.state() != DaemonState::stopped || want_daemon)) {
+        pending_daemon_apply_ = true;
+        return;
+    }
+
+    pending_daemon_apply_ = false;
+    daemon_signature_ = sig;
+    daemon_signature_valid_ = true;
+    if (want_daemon)
         daemon_.start(rc_.executable(), store_.settings.rclone_config_path, pass);
     else
         daemon_.stop();
@@ -1540,7 +1558,12 @@ void Controller::start_task(std::shared_ptr<Task> t, std::vector<Step> steps,
             s.temp_file.clear();
     }
     t->queued = true;
-    t->conflict_key = steps.empty() ? std::string() : QueueScheduler::conflict_key_for(steps.front().dst);
+    t->conflict_keys.clear();
+    for (const auto &s : steps) {
+        t->conflict_keys.push_back(QueueScheduler::conflict_key_for(s.dst));
+        if (s.mode == "move")
+            t->conflict_keys.push_back(QueueScheduler::conflict_key_for(s.src));
+    }
     t->detail = "En cola…";
     tasks_.push_back(t);
     pending_.push_back({ t, std::move(steps), std::move(on_done) });
@@ -1554,16 +1577,30 @@ void Controller::start_task(std::shared_ptr<Task> t, std::vector<Step> steps,
 
 void Controller::pump_queue()
 {
+    // Apply deferred daemon configuration changes before launching new tasks once the current ones finish.
+    if (pending_daemon_apply_) {
+        if (tasks_.empty()) {
+            pending_daemon_apply_ = false;
+            apply_rc_config_settings();
+        } else {
+            for (auto &t : tasks_)
+                if (t->queued)
+                    t->detail = "Esperando a aplicar ajustes del motor…";
+            refresh_active();
+            return;
+        }
+    }
+
     std::vector<RunningEntry> running;
     for (const auto &t : tasks_)
         if (!t->queued)
-            running.push_back({ t->id, t->conflict_key });
+            running.push_back({ t->id, t->conflict_keys });
 
     queue_sched_.clear();
     queue_sched_.set_running(std::move(running));
     queue_sched_.set_paused(queue_paused_);
     for (const auto &p : pending_)
-        queue_sched_.enqueue({ p.task->id, priority_for_trigger(p.task->trigger), p.task->conflict_key });
+        queue_sched_.enqueue({ p.task->id, priority_for_trigger(p.task->trigger), p.task->conflict_keys });
 
     std::vector<std::string> to_launch = queue_sched_.select_dispatchable(store_.settings.max_parallel_jobs);
     std::vector<PendingTask> launching;
@@ -1649,7 +1686,8 @@ void Controller::launch_task(PendingTask pending)
 
         std::vector<std::string> failures;
         if (!t->handle.killed() && slot_lease.has_value() && (job_id.empty() || held_job_lock.has_value())) {
-            for (auto &s : steps) {
+            for (size_t step_idx = 0; step_idx < steps.size(); ++step_idx) {
+                auto &s = steps[step_idx];
                 if (t->handle.killed()) {
                     ok = false;
                     err = "Cancelado por el usuario.";
@@ -1713,7 +1751,7 @@ void Controller::launch_task(PendingTask pending)
                             payload[it.key()] = it.value();
 
                     std::string start_err;
-                    const std::string group = "rl/" + t->id;
+                    const std::string group = "rl/" + t->id + "/" + std::to_string(step_idx);
                     const int64_t rc_jobid = blocks
                         ? rc_client.start_async_job(endpoint, payload, group, start_err) : 0;
 
@@ -1723,15 +1761,12 @@ void Controller::launch_task(PendingTask pending)
                     } else {
                         on_log("info", "Tarea ejecutándose en el motor en segundo plano (RC, trabajo " +
                                            std::to_string(rc_jobid) + ")");
-                        bool finished = false, success = false, cancelled_rc = false;
+                        bool finished = false, success = false;
                         std::string rc_err, initial_exec_id;
                         int comm_failures = 0;
                         while (!finished) {
-                            if (t->handle.killed()) {
-                                rc_client.stop_job(rc_jobid);
-                                cancelled_rc = true;
-                                break;
-                            }
+                            if (t->handle.killed())
+                                break; // exit poll loop -> drain below stops & waits for physical stop
                             std::string comm;
                             auto stj = rc_client.stats_for_group(group, &comm);
                             if (stj)
@@ -1763,13 +1798,27 @@ void Controller::launch_task(PendingTask pending)
                             }
                             std::this_thread::sleep_for(std::chrono::milliseconds(500));
                         }
-                        if (cancelled_rc || t->handle.killed()) {
-                            r = { false, "Cancelado por el usuario." };
-                        } else if (finished && success) {
-                            r = { true, {} };
-                        } else {
-                            r = { false, rc_err.empty() ? "La transferencia en segundo plano no se completó." : rc_err };
+
+                        // Safety invariant (C1): NEVER release the destination/job/slot locks while this RC job
+                        // could still be writing. Drain waits until job/status reports finished or rcd is dead.
+                        if (!(finished && success)) {
+                            post([this, t] {
+                                t->detail = "Deteniendo tarea en el motor en segundo plano…";
+                                refresh_active();
+                            });
+                            drain_and_stop_rc_job(rc_client, rc_jobid,
+                                                 [this] { return daemon_.child_alive(); }, {}, 400);
                         }
+                        nlohmann::json clean_out;
+                        std::string clean_err;
+                        rc_client.call_json("core/stats-delete", { { "group", group } }, clean_out, clean_err, 2000);
+
+                        if (t->handle.killed())
+                            r = { false, "Cancelado por el usuario." };
+                        else if (finished && success)
+                            r = { true, {} };
+                        else
+                            r = { false, rc_err.empty() ? "La transferencia en segundo plano no se completó." : rc_err };
                     }
                 } else {
                     on_log("info", "Modo directo (CLI): " + choice.reason);
@@ -2047,12 +2096,13 @@ void Controller::finish_task(const std::shared_ptr<Task> &t, bool ok, bool cance
     r.progress = ok ? 1.f : t->progress;
     r.speed = S("");
     r.state = S(state);
-    const ErrorHint hint = ok || cancelled ? ErrorHint {} : explain_error(err);
-    const std::string shown_err = ok || cancelled ? err : friendly_error(err);
+    const std::string safe_err = redact_secrets(err);
+    const ErrorHint hint = ok || cancelled ? ErrorHint {} : explain_error(safe_err);
+    const std::string shown_err = ok || cancelled ? safe_err : friendly_error(safe_err);
     std::string info = ok ? (t->dry ? "Simulación · " : "") + format_size(t->bytes) + " · " + std::to_string(t->files) + " arch. · " + format_duration(secs)
                           : (cancelled ? "Cancelado" : shown_err);
     r.info = S(info);
-    r.technical = S(!ok && !cancelled && hint.known() ? err : "");
+    r.technical = S(!ok && !cancelled && hint.known() ? safe_err : "");
     r.can_retry = !ok && static_cast<bool>(t->retry);
     if (r.can_retry)
         retry_actions_[t->id] = t->retry;
@@ -2078,7 +2128,7 @@ void Controller::finish_task(const std::shared_ptr<Task> &t, bool ok, bool cance
         h.bytes = t->bytes;
         h.files = t->files;
         h.seconds = secs;
-        h.error = ok ? "" : err;
+        h.error = ok ? "" : safe_err;
         store_.add_history(std::move(h));
         persist();
         refresh_history();
@@ -2906,6 +2956,7 @@ void Controller::run_job(const std::string &id, bool dry, const std::string &tri
         running_jobs_.erase(id);
         if (Job *j = store_.find_job(id)) {
             j->last_status = ok ? "ok" : cancelled ? "" : "error";
+            j->status_ms = now_unix_ms();
             persist();
         }
         refresh_jobs();
@@ -3164,7 +3215,10 @@ void Controller::offer_background_failures()
 
 void Controller::check_schedules()
 {
-    if (!rc_.available() || background_scheduler_active_)
+    if (!rc_.available())
+        return;
+    store_.refresh_job_run_marks(std::vector<std::string>(running_jobs_.begin(), running_jobs_.end()));
+    if (background_scheduler_active_)
         return;
     int64_t now = now_unix();
     std::vector<std::string> due;
@@ -3497,6 +3551,7 @@ void Controller::apply_settings()
     s.use_managed_rclone = B().get_set_use_managed_rclone();
 
     const std::string new_cfg_path = trim(T(B().get_set_rclone_config_path()));
+    bool cfg_changed = false;
     if (new_cfg_path != s.rclone_config_path) {
         bool mounts_active = false;
         for (const auto &[id, rt] : mount_rt_)
@@ -3504,12 +3559,17 @@ void Controller::apply_settings()
                 mounts_active = true;
         if (update_blockers() > 0 || mounts_active) {
             toast("No se puede cambiar el archivo .conf mientras haya transferencias o montajes activos.", true);
+            load_settings_into_ui();
+            return;
         } else if (!new_cfg_path.empty() && !plat::path_exists(new_cfg_path)) {
             toast("No existe el archivo .conf indicado: " + new_cfg_path, true);
+            load_settings_into_ui();
+            return;
         } else {
             s.rclone_config_path = new_cfg_path;
             s.rclone_config_pass_enc.clear();
             session_config_pass_.clear();
+            cfg_changed = true;
         }
     }
     if (B().get_set_remember_config_pass()) {
@@ -3532,6 +3592,10 @@ void Controller::apply_settings()
     if (!had && rc_.available()) {
         load_remotes_async();
         navigate(0, "", plat::user_profile(), false);
+    } else if (cfg_changed && rc_.available()) {
+        load_remotes_async();
+        load(0);
+        load(1);
     }
 }
 
@@ -3812,8 +3876,8 @@ void Controller::bind_callbacks()
 
     b.on_history_clear([this] {
         confirm("Borrar historial", "Se borrará todo el historial de operaciones.", "Borrar", true, [this] {
-            store_.history.clear();
-            persist();
+            if (!store_.clear_history())
+                toast("No se pudo borrar el historial en disco.", true);
             refresh_history();
         });
     });
@@ -3833,8 +3897,8 @@ void Controller::bind_callbacks()
     });
     b.on_apply_rc_bwlimit([this] {
         const std::string spec = trim(T(B().get_rc_bwlimit_input()));
-        if (!valid_bwlimit(spec)) {
-            toast("Formato de límite no válido. Usa p. ej. 2M, 512k u horarios como 09:00,2M 18:00,off.", true);
+        if (!valid_single_bwlimit(spec)) {
+            toast("Para el límite en vivo usa un valor simple como 2M o 512k (o vacío para quitar). Los horarios van en Ajustes.", true);
             return;
         }
         RcClient client("", "", "");

@@ -97,8 +97,61 @@ void run_daemon_tests()
         test_require(d.get_client(client) && client.base_url().rfind("http://127.0.0.1:", 0) == 0,
                      "get_client returns configured loopback client when ready");
         test_require(!d.status_text().empty(), "status_text non-empty when ready");
+        test_require(d.child_alive(), "child_alive() true while supervised healthy child runs");
         d.stop();
-        test_require(d.state() == DaemonState::stopped && child_killed.load(),
-                     "stop() kills supervised child and sets stopped state");
+        test_require(d.state() == DaemonState::stopped && child_killed.load() && !d.child_alive(),
+                     "stop() kills supervised child and sets stopped state, child_alive false");
+    }
+
+    // Child that never answers readiness but stays alive must be killed after readiness timeout (no zombie loop).
+    {
+        RcdDaemon d;
+        std::atomic<int> children_killed{ 0 };
+        d.set_process_runner_for_tests(
+            [&](const std::string &, const std::vector<std::string> &, ProcessHandle *h,
+                const RunProcessOptions &) {
+                while (h && !h->killed())
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                if (h && h->killed())
+                    ++children_killed;
+                ProcessResult r; r.started = true; r.exit_code = 1; return r;
+            },
+            [](const std::string &, const std::string &, const std::string &, const std::string &,
+               const std::string &, int) {
+                HttpResponse r; r.error = "not ready"; return r;
+            },
+            0.001, 300);
+        d.start("rclone.exe", "");
+        test_require(wait_state(d, DaemonState::unavailable, 8000),
+                     "hung-but-alive daemon is killed after readiness timeout and reaches unavailable");
+        d.stop();
+        test_require(children_killed.load() >= 1, "hung rcd process was physically killed on readiness timeout");
+    }
+
+    // Process that answers core/version once and immediately crashes repeatedly must not relaunch forever.
+    {
+        RcdDaemon d;
+        std::atomic<int> launches{ 0 };
+        d.set_process_runner_for_tests(
+            [&](const std::string &, const std::vector<std::string> &, ProcessHandle *,
+                const RunProcessOptions &) {
+                ++launches;
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                ProcessResult r; r.started = true; r.exit_code = 0; return r; // exits right after becoming ready
+            },
+            [](const std::string &, const std::string &, const std::string &, const std::string &,
+               const std::string &, int) {
+                HttpResponse r; r.ok = true; r.status = 200; r.body = R"({"version":"v1.76.0"})"; return r;
+            },
+            0.01);
+        d.start("rclone.exe", "");
+        test_require(wait_state(d, DaemonState::unavailable, 8000),
+                     "crash-looping daemon (ready then immediate exit) eventually enters unavailable");
+        RcClient c("", "", "");
+        test_require(!d.get_client(c), "get_client false when crash-looping daemon unavailable");
+        const int after = launches.load();
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        test_require(launches.load() == after, "no further relaunches happen after entering unavailable");
+        d.stop();
     }
 }

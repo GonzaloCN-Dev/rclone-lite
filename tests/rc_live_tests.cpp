@@ -1,3 +1,4 @@
+#include "config_crypto.h"
 #include "daemon.h"
 #include "passwords.h"
 #include "proc.h"
@@ -28,6 +29,18 @@ void live_require(bool ok, const char *msg)
 {
     if (!ok)
         throw LiveFailure(msg);
+}
+
+void write_file_small(const fs::path &p, const std::string &s)
+{
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f << s;
+}
+
+std::string read_file_small(const fs::path &p)
+{
+    std::ifstream f(p, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
 }
 
 int pick_free_port()
@@ -190,6 +203,42 @@ void run_rc_live_body(const std::string &rclone_exe)
         live_require(vr.ok && vr.status == 200, "managed daemon serves real authenticated RC requests");
         managed.stop();
         live_require(managed.state() == DaemonState::stopped, "RcdDaemon.stop stops real rclone rcd cleanly");
+    }
+
+    // Automated E2E: run_config_encryption with the real RcloneLite.exe helper located in a path with spaces.
+    {
+        wchar_t self[MAX_PATH] = {};
+        GetModuleFileNameW(nullptr, self, MAX_PATH);
+        fs::path build_dir = fs::path(self).parent_path();
+        fs::path src_exe = build_dir / L"RcloneLite.exe";
+        fs::path src_dll = build_dir / L"slint_cpp.dll";
+        fs::path spaced_dir = root / L"Rclone Lite Helper Space Test";
+        std::error_code ec2;
+        fs::create_directories(spaced_dir, ec2);
+        live_require(fs::exists(src_exe) && fs::exists(src_dll), "RcloneLite.exe and slint_cpp.dll exist next to test exe");
+        fs::copy_file(src_exe, spaced_dir / L"RcloneLite.exe", fs::copy_options::overwrite_existing, ec2);
+        fs::copy_file(src_dll, spaced_dir / L"slint_cpp.dll", fs::copy_options::overwrite_existing, ec2);
+
+        fs::path cfg_path = root / L"enc-probe.conf";
+        write_file_small(cfg_path, "[localtest]\ntype = local\n");
+        const std::string cfg_s = cfg_path.string();
+        const std::string helper_s = (spaced_dir / L"RcloneLite.exe").string();
+
+        auto e1 = run_config_encryption(rclone_exe, cfg_s, "set", "", "AutoPassUno1", helper_s);
+        live_require(e1.ok, ("E2E config encryption set failed: " + e1.message).c_str());
+        live_require(read_file_small(cfg_path).find("type = local") == std::string::npos,
+                     "config file is encrypted on disk after set");
+
+        auto bad = run_config_encryption(rclone_exe, cfg_s, "set", "WrongOldPass", "OtherPass9", helper_s);
+        live_require(!bad.ok, "wrong current password is rejected before re-encrypting");
+
+        auto e2 = run_config_encryption(rclone_exe, cfg_s, "set", "AutoPassUno1", "AutoPassDos2", helper_s);
+        live_require(e2.ok, ("E2E config encryption rotate failed: " + e2.message).c_str());
+
+        auto e3 = run_config_encryption(rclone_exe, cfg_s, "remove", "AutoPassDos2", "", helper_s);
+        live_require(e3.ok, ("E2E config encryption remove failed: " + e3.message).c_str());
+        live_require(read_file_small(cfg_path).find("type = local") != std::string::npos,
+                     "config file is readable plain text after remove");
     }
 
     fs::remove_all(root, ec);
