@@ -1,3 +1,4 @@
+#include "daemon.h"
 #include "passwords.h"
 #include "proc.h"
 #include "rc.h"
@@ -106,6 +107,8 @@ void run_rc_live_body(const std::string &rclone_exe)
         std::thread *t;
         ~Cleanup()
         {
+            if (!t)
+                return;
             h->kill();
             if (t->joinable())
                 t->join();
@@ -168,6 +171,26 @@ void run_rc_live_body(const std::string &rclone_exe)
     auto bw_off = client.set_bwlimit_live("");
     live_require(bw_off.ok, ("set_bwlimit_live('') to off failed: " + bw_off.message).c_str());
 
-    // Cleanup runs via RAII guard (kills rcd and joins thread).
+    // Stop the first manual rcd cleanly before testing RcdDaemon's own lifecycle.
+    cleanup.h->kill();
+    if (cleanup.t->joinable())
+        cleanup.t->join();
+    cleanup.t = nullptr;
+
+    {
+        RcdDaemon managed;
+        managed.start(rclone_exe, (root / L"empty.conf").string());
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (managed.state() != DaemonState::ready && std::chrono::steady_clock::now() < dl)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        live_require(managed.state() == DaemonState::ready, "RcdDaemon with real rclone rcd reaches ready state");
+        RcClient mc("", "", "");
+        live_require(managed.get_client(mc), "RcdDaemon get_client returns live client");
+        auto vr = mc.post("core/version", json::object(), 5000);
+        live_require(vr.ok && vr.status == 200, "managed daemon serves real authenticated RC requests");
+        managed.stop();
+        live_require(managed.state() == DaemonState::stopped, "RcdDaemon.stop stops real rclone rcd cleanly");
+    }
+
     fs::remove_all(root, ec);
 }

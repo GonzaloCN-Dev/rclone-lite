@@ -224,6 +224,7 @@ int main()
     run_rclone_config_tests();
     run_rc_tests();
     run_daemon_tests();
+    run_queue_tests();
 
     std::cout << "All logic tests passed.\n";
     return 0;
