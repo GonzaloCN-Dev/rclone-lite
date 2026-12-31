@@ -2,8 +2,10 @@
 #include "close_policy.h"
 #include "daemon.h"
 #include "diagnostics.h"
+#include "config_crypto.h"
 #include "queue.h"
 #include "rc.h"
+#include "rclone_manager.h"
 #include "secrets.h"
 #include "slots.h"
 
@@ -273,6 +275,9 @@ private:
     void apply_remotes(std::vector<RemoteInfo> list);
     void refresh_rclone_state();
     std::string effective_exe_path() const;
+    void refresh_config_crypto_status();
+    void refresh_managed_rclone_status();
+    void run_config_crypto_flow(bool encrypt);
 
     // ---- explorer
     int remote_index_of(const std::string &remote) const;
@@ -390,6 +395,7 @@ private:
     bool queue_paused_ = false;
     RcdDaemon daemon_;
     std::string session_config_pass_;
+    bool managed_dl_busy_ = false;
     std::map<std::string, std::function<void()>> retry_actions_;
     std::shared_ptr<PlanCollector> last_plan_;
     std::shared_ptr<slint::VectorModel<PlanRow>> plan_rows_ = std::make_shared<slint::VectorModel<PlanRow>>();
@@ -578,7 +584,147 @@ void Controller::reauth_remote_named(const std::string &name)
 
 std::string Controller::effective_exe_path() const
 {
-    return store_.settings.rclone_path.empty() ? Rclone::auto_detect() : store_.settings.rclone_path;
+    const std::string managed = managed_rclone_exe_for(store_.settings.rclone_managed_version);
+    std::error_code ec;
+    const bool exists = !managed.empty() && std::filesystem::exists(std::filesystem::path(utf8_to_wide(managed)), ec);
+    return resolve_rclone_choice(store_.settings.rclone_path, store_.settings.use_managed_rclone,
+                                 managed, exists, Rclone::auto_detect());
+}
+
+void Controller::refresh_managed_rclone_status()
+{
+    const std::string managed = managed_rclone_exe_for(store_.settings.rclone_managed_version);
+    std::error_code ec;
+    const bool installed = std::filesystem::exists(std::filesystem::path(utf8_to_wide(managed)), ec);
+    std::string text = installed
+        ? "rclone gestionado instalado y verificado en: " + managed
+        : "Copia gestionada aún no descargada (versión fija de pruebas: " + store_.settings.rclone_managed_version + ").";
+    text += "\nMotor activo ahora: " + (rc_.executable().empty() ? std::string("ninguno") : rc_.executable());
+    B().set_managed_rclone_status(S(text));
+}
+
+void Controller::refresh_config_crypto_status()
+{
+    std::string base = store_.settings.rclone_config_path.empty()
+        ? "Archivo activo: configuración estándar de rclone."
+        : "Archivo activo: " + store_.settings.rclone_config_path;
+    B().set_config_crypto_status(S(base + "\nComprobando estado de cifrado…"));
+    const std::string exe = rc_.executable();
+    const std::string cfg = store_.settings.rclone_config_path;
+    const bool unlocked = !session_config_pass_.empty();
+    if (exe.empty()) {
+        B().set_config_crypto_status(S(base + "\nEstado: rclone no disponible."));
+        return;
+    }
+    spawn([this, exe, cfg, base, unlocked] {
+        std::vector<std::string> args = { "config", "encryption", "check" };
+        if (!cfg.empty())
+            args.push_back("--config=" + cfg);
+        RunProcessOptions opts;
+        opts.timeout_ms = 15000;
+        opts.env_overrides.push_back({ L"RCLONE_CONFIG_PASS", L"" });
+        auto r = run_process(exe, args, {}, {}, nullptr, opts);
+        std::string state = r.exit_code == 2 ? "sin cifrar" : "cifrado";
+        if (r.exit_code != 2)
+            state += unlocked ? " (desbloqueado en esta sesión)" : " (bloqueado: pulsa «Desbloquear en sesión» si tus tareas no lo abren)";
+        post([this, base, state] { B().set_config_crypto_status(S(base + "\nEstado: " + state + ".")); });
+    });
+}
+
+void Controller::run_config_crypto_flow(bool encrypt)
+{
+    if (update_blockers() > 0) {
+        toast("Espera a que terminen las transferencias activas antes de cifrar o descifrar la configuración.", true);
+        return;
+    }
+    const std::string exe = rc_.executable();
+    const std::string cfg = store_.settings.rclone_config_path;
+    const std::string shown_target = cfg.empty() ? "configuración por defecto de rclone" : cfg;
+
+    auto exec_op = [this, shown_target](const std::string &mode, const std::string &old_pass, const std::string &new_pass) {
+        toast("Aplicando cambios de cifrado en la configuración…");
+        const bool remember = B().get_set_remember_config_pass();
+        spawn([this, mode, old_pass, new_pass, remember] {
+            const std::string exe = rc_.executable();
+            const std::string cfg = rc_.config_path();
+            OpResult r = run_config_encryption(exe, cfg, mode, old_pass, new_pass, current_executable_path());
+            post([this, r, mode, new_pass, remember] {
+                if (!r.ok) {
+                    toast(r.message, true);
+                    return;
+                }
+                session_config_pass_ = (mode == "set") ? new_pass : std::string();
+                store_.settings.rclone_config_pass_enc =
+                    (remember && !session_config_pass_.empty()) ? dpapi_protect(session_config_pass_) : std::string();
+                persist();
+                apply_rc_config_settings();
+                load_remotes_async();
+                refresh_config_crypto_status();
+                toast(mode == "set" ? "Configuración cifrada y verificada con la nueva contraseña."
+                                    : "Cifrado eliminado de la configuración.");
+            });
+        });
+    };
+
+    spawn([this, encrypt, exe, cfg, shown_target, exec_op] {
+        std::vector<std::string> args = { "config", "encryption", "check" };
+        if (!cfg.empty())
+            args.push_back("--config=" + cfg);
+        RunProcessOptions opts;
+        opts.timeout_ms = 15000;
+        opts.env_overrides.push_back({ L"RCLONE_CONFIG_PASS", L"" });
+        auto r = run_process(exe, args, {}, {}, nullptr, opts);
+        const bool already = r.exit_code != 2;
+
+        post([this, encrypt, already, shown_target, exec_op] {
+            if (!encrypt && !already) {
+                toast("El archivo de configuración activo no está cifrado.");
+                return;
+            }
+            auto ask_new_and_run = [this, already, exec_op](const std::string &old_pass) {
+                if (!already) {
+                    ask("Cifrar archivo de configuración",
+                        "Se cifrará la configuración indicada. Sin la contraseña no podrás abrirla ni usarla en trabajos. Guárdala en un lugar seguro.",
+                        "Contraseña nueva", "", "Cifrar",
+                        [old_pass, exec_op](const std::string &np) {
+                            if (np.empty())
+                                return;
+                            exec_op("set", old_pass, np);
+                        });
+                } else {
+                    ask("Cambiar contraseña del archivo de configuración",
+                        "Introduce la NUEVA contraseña con la que quedará cifrada la configuración.",
+                        "Nueva contraseña", "", "Cambiar contraseña",
+                        [old_pass, exec_op](const std::string &np) {
+                            if (!np.empty())
+                                exec_op("set", old_pass, np);
+                        });
+                }
+            };
+
+            if (!encrypt) {
+                const std::string known_pass = session_config_pass_;
+                if (!known_pass.empty()) {
+                    confirm("Quitar cifrado", "Se quitará la contraseña del archivo de configuración activo (" +
+                            shown_target + "). ¿Continuar?", "Quitar cifrado", true,
+                            [known_pass, exec_op] { exec_op("remove", known_pass, ""); });
+                } else {
+                    ask("Quitar cifrado", "Introduce la contraseña actual del archivo de configuración.",
+                        "Contraseña actual", "", "Quitar cifrado",
+                        [exec_op](const std::string &op) { if (!op.empty()) exec_op("remove", op, ""); });
+                }
+                return;
+            }
+
+            if (already && session_config_pass_.empty()) {
+                ask("Contraseña actual del .conf", "La configuración está cifrada. Introduce su contraseña actual antes de cambiarla.",
+                    "Contraseña actual", "", "Continuar",
+                    [ask_new_and_run](const std::string &op) { if (!op.empty()) ask_new_and_run(op); });
+            } else {
+                ask_new_and_run(session_config_pass_);
+            }
+        });
+    });
 }
 
 void Controller::apply_rc_config_settings()
@@ -3315,7 +3461,14 @@ void Controller::load_settings_into_ui()
     B().set_set_auto_tune(s.auto_tune);
     B().set_set_update_existing(s.update_existing);
     B().set_set_background_schedules(s.background_schedules);
+    B().set_set_max_parallel_jobs(S(std::to_string(s.max_parallel_jobs)));
+    B().set_set_use_rc_daemon(s.use_rc_daemon);
+    B().set_set_rclone_config_path(S(s.rclone_config_path));
+    B().set_set_use_managed_rclone(s.use_managed_rclone);
+    B().set_set_remember_config_pass(!s.rclone_config_pass_enc.empty());
     rc_.set_auto_tune(s.auto_tune);
+    refresh_managed_rclone_status();
+    refresh_config_crypto_status();
     ui_->global<Theme>().set_dark(s.dark_theme);
 }
 
@@ -3339,6 +3492,32 @@ void Controller::apply_settings()
     s.auto_tune = B().get_set_auto_tune();
     s.update_existing = B().get_set_update_existing();
     s.background_schedules = B().get_set_background_schedules();
+    s.max_parallel_jobs = parse_int(T(B().get_set_max_parallel_jobs()), 2, 1, 8);
+    s.use_rc_daemon = B().get_set_use_rc_daemon();
+    s.use_managed_rclone = B().get_set_use_managed_rclone();
+
+    const std::string new_cfg_path = trim(T(B().get_set_rclone_config_path()));
+    if (new_cfg_path != s.rclone_config_path) {
+        bool mounts_active = false;
+        for (const auto &[id, rt] : mount_rt_)
+            if (rt.state != "unmounted")
+                mounts_active = true;
+        if (update_blockers() > 0 || mounts_active) {
+            toast("No se puede cambiar el archivo .conf mientras haya transferencias o montajes activos.", true);
+        } else if (!new_cfg_path.empty() && !plat::path_exists(new_cfg_path)) {
+            toast("No existe el archivo .conf indicado: " + new_cfg_path, true);
+        } else {
+            s.rclone_config_path = new_cfg_path;
+            s.rclone_config_pass_enc.clear();
+            session_config_pass_.clear();
+        }
+    }
+    if (B().get_set_remember_config_pass()) {
+        if (s.rclone_config_pass_enc.empty() && !session_config_pass_.empty())
+            s.rclone_config_pass_enc = dpapi_protect(session_config_pass_);
+    } else {
+        s.rclone_config_pass_enc.clear();
+    }
     rc_.set_auto_tune(s.auto_tune);
     if (persist())
         sync_background_scheduler();
@@ -3726,6 +3905,84 @@ void Controller::bind_callbacks()
         std::string p = plat::open_file_dialog("Seleccionar rclone.exe", L"rclone.exe\0rclone.exe\0Ejecutables (*.exe)\0*.exe\0\0");
         if (!p.empty())
             B().set_set_rclone_path(S(p));
+    });
+    b.on_settings_browse_config([this] {
+        std::string p = plat::open_file_dialog("Seleccionar archivo rclone.conf",
+                                               L"Archivos de configuración (*.conf)\0*.conf\0Todos los archivos (*.*)\0*.*\0\0");
+        if (!p.empty())
+            B().set_set_rclone_config_path(S(p));
+    });
+    b.on_install_managed_rclone([this] {
+        if (managed_dl_busy_)
+            return;
+        managed_dl_busy_ = true;
+        B().set_managed_rclone_busy(true);
+        B().set_managed_rclone_status(S("Descargando rclone " + store_.settings.rclone_managed_version + " desde downloads.rclone.org…"));
+        spawn([this] {
+            const std::string ver = store_.settings.rclone_managed_version;
+            std::string out_path;
+            OpResult r = install_managed_rclone(ver, [this](int64_t done, int64_t total) {
+                const std::string msg = total > 0
+                    ? "Descargando rclone: " + format_size(done) + " de " + format_size(total)
+                    : "Descargando rclone: " + format_size(done);
+                post([this, msg] { B().set_managed_rclone_status(S(msg)); });
+            }, out_path);
+            post([this, r, out_path] {
+                managed_dl_busy_ = false;
+                B().set_managed_rclone_busy(false);
+                if (r.ok) {
+                    store_.settings.use_managed_rclone = true;
+                    B().set_set_use_managed_rclone(true);
+                    persist();
+                    refresh_rclone_state();
+                    refresh_managed_rclone_status();
+                    load_remotes_async();
+                    toast("rclone gestionado descargado y verificado (SHA-256).");
+                } else {
+                    refresh_managed_rclone_status();
+                    toast("No se pudo descargar rclone: " + r.message, true);
+                }
+            });
+        });
+    });
+    b.on_encrypt_rclone_config([this] { run_config_crypto_flow(true); });
+    b.on_decrypt_rclone_config([this] { run_config_crypto_flow(false); });
+    b.on_unlock_rclone_config([this] {
+        ask("Desbloquear configuración",
+            "Introduce la contraseña del archivo rclone.conf para desbloquearlo en esta sesión.",
+            "Contraseña del archivo de configuración", "", "Desbloquear",
+            [this](const std::string &pass) {
+                if (pass.empty())
+                    return;
+                toast("Comprobando contraseña…");
+                const std::string exe = rc_.executable();
+                const std::string cfg = store_.settings.rclone_config_path;
+                spawn([this, exe, cfg, pass] {
+                    std::vector<std::string> args = { "config", "encryption", "check" };
+                    if (!cfg.empty())
+                        args.push_back("--config=" + cfg);
+                    RunProcessOptions opts;
+                    opts.timeout_ms = 20000;
+                    opts.env_overrides.push_back({ L"RCLONE_CONFIG_PASS", utf8_to_wide(pass) });
+                    auto r = run_process(exe, args, {}, {}, nullptr, opts);
+                    const bool ok = r.exit_code == 0;
+                    post([this, ok, pass] {
+                        if (!ok) {
+                            toast("La contraseña introducida no abre la configuración.", true);
+                            return;
+                        }
+                        session_config_pass_ = pass;
+                        if (B().get_set_remember_config_pass()) {
+                            store_.settings.rclone_config_pass_enc = dpapi_protect(pass);
+                            persist();
+                        }
+                        apply_rc_config_settings();
+                        load_remotes_async();
+                        refresh_config_crypto_status();
+                        toast("Configuración desbloqueada correctamente.");
+                    });
+                });
+            });
     });
     b.on_open_data_folder([] { plat::open_path(Store::data_dir()); });
     b.on_check_updates([this] { check_updates(true); });

@@ -21,3 +21,4 @@ void run_rc_tests();
 void run_daemon_tests();
 void run_queue_tests();
 void run_config_crypto_tests();
+void run_rclone_manager_tests();

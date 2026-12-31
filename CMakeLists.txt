@@ -48,6 +48,7 @@ add_executable(RcloneLite WIN32
     src/daemon.cpp
     src/queue.cpp
     src/config_crypto.cpp
+    src/rclone_manager.cpp
     resources/app.rc
 )
 
@@ -81,6 +82,7 @@ if(BUILD_TESTING)
         tests/daemon_tests.cpp
         tests/queue_tests.cpp
         tests/config_crypto_tests.cpp
+        tests/rclone_manager_tests.cpp
         src/daemon.cpp
         src/queue.cpp
         src/config_crypto.cpp
@@ -89,6 +91,7 @@ if(BUILD_TESTING)
         src/platform.cpp
         src/proc.cpp
         src/rc.cpp
+        src/rclone_manager.cpp
         src/secrets.cpp
         src/slots.cpp
         src/rclone.cpp
@@ -107,6 +110,7 @@ if(BUILD_TESTING)
         tests/rclone_integration_tests.cpp
         tests/rc_live_tests.cpp
         src/config_crypto.cpp
+        src/rclone_manager.cpp
         src/daemon.cpp
         src/diagnostics.cpp
         src/passwords.cpp
