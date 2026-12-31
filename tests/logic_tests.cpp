@@ -219,6 +219,7 @@ int main()
 
     run_proc_tests();
     run_secrets_tests();
+    run_slots_tests();
 
     std::cout << "All logic tests passed.\n";
     return 0;

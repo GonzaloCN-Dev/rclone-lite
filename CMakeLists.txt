@@ -43,6 +43,7 @@ add_executable(RcloneLite WIN32
     src/updater.cpp
     src/secrets.cpp
     src/passwords.cpp
+    src/slots.cpp
     resources/app.rc
 )
 
@@ -69,11 +70,13 @@ if(BUILD_TESTING)
         tests/logic_tests.cpp
         tests/proc_tests.cpp
         tests/secrets_tests.cpp
+        tests/slots_tests.cpp
         src/diagnostics.cpp
         src/passwords.cpp
         src/platform.cpp
         src/proc.cpp
         src/secrets.cpp
+        src/slots.cpp
         src/rclone.cpp
         src/scheduler.cpp
         src/store.cpp
