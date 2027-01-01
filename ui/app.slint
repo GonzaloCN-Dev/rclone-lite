@@ -4,7 +4,9 @@ import { Icon, IconBtn, Btn, Badge, Sep, Spinner } from "widgets.slint";
 import { Pane } from "explorer.slint";
 import { TransferPanel } from "transfers.slint";
 import { RemotesPage, JobsPage, MountsPage, HistoryPage, SettingsPage } from "pages.slint";
-import { ConfirmDialog, JobDialog, RemoteWizard, MountDialog, ComparePanel, PlanDialog } from "dialogs.slint";
+import { ConfirmDialog, JobDialog, RemoteWizard, MountDialog, ComparePanel, PlanDialog, PropertiesDialog } from "dialogs.slint";
+import { PaletteDialog } from "palette.slint";
+import { TreemapDialog } from "treemap.slint";
 
 export { Backend, Theme }
 
@@ -133,12 +135,61 @@ component ExplorerPage inherits Rectangle {
                 }
                 Text {
                     height: 16px;
-                    text: "Atajos: F2 renombrar · F5 copiar · F6 mover · F7 carpeta nueva · F8 eliminar";
+                    text: "Atajos: F2 renombrar · F5 copiar · F6 mover · F7 carpeta nueva · F8 eliminar · Ctrl+K paleta · Ctrl+T pestaña · Ctrl+F5 actualizar";
                     font-size: 10px;
                     color: Theme.text-faint;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
+            }
+        }
+
+        // Favorites bar
+        if Backend.favorites.length > 0: Rectangle {
+            height: 32px;
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 6px;
+                Text {
+                    text: "Favoritos:";
+                    font-size: 11px;
+                    color: Theme.text-dim;
+                    vertical-alignment: center;
+                }
+                for f[i] in Backend.favorites: Rectangle {
+                    visible: i < 10;
+                    height: 24px;
+                    y: 4px;
+                    min-width: 40px;
+                    max-width: 150px;
+                    horizontal-stretch: 1;
+                    border-radius: 6px;
+                    background: ft.has-hover ? Theme.hover : Theme.surface2;
+                    Text {
+                        text: f;
+                        font-size: 11px;
+                        color: Theme.text;
+                        x: 8px;
+                        width: parent.width - 30px;
+                        height: parent.height;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    ft := TouchArea {
+                        mouse-cursor: MouseCursor.pointer;
+                        clicked => { Backend.fav-open(i); }
+                    }
+                    IconBtn {
+                        x: parent.width - 22px;
+                        y: 3px;
+                        box: 18px;
+                        glyph: "\u{E711}";
+                        tint: Theme.text-faint;
+                        clicked => { Backend.fav-remove(i); }
+                    }
+                }
+                Rectangle { horizontal-stretch: 4; }
             }
         }
 
@@ -150,7 +201,7 @@ component ExplorerPage inherits Rectangle {
                 padding-left: 14px;
                 padding-right: 14px;
                 spacing: 10px;
-                Pane {
+                left_pane := Pane {
                     side: 0;
                     active: Backend.active-side == 0;
                     remotes: Backend.remote-names;
@@ -162,8 +213,16 @@ component ExplorerPage inherits Rectangle {
                     summary: Backend.left-summary;
                     sort-key: Backend.left-sort-key;
                     sort-asc: Backend.left-sort-asc;
+                    tabs: Backend.left-tabs;
+                    active-tab: Backend.left-active-tab;
+                    filter-text: Backend.left-filter-text;
+                    sizes-busy: Backend.left-sizes-busy;
+                    searching: Backend.left-searching;
+                    search-banner: Backend.left-search-banner;
+                    close-menus-token: Backend.menu-close-token;
+                    menu-action(a) => { Backend.context-action(0, a); }
                 }
-                Pane {
+                right_pane := Pane {
                     side: 1;
                     active: Backend.active-side == 1;
                     remotes: Backend.remote-names;
@@ -175,6 +234,14 @@ component ExplorerPage inherits Rectangle {
                     summary: Backend.right-summary;
                     sort-key: Backend.right-sort-key;
                     sort-asc: Backend.right-sort-asc;
+                    tabs: Backend.right-tabs;
+                    active-tab: Backend.right-active-tab;
+                    filter-text: Backend.right-filter-text;
+                    sizes-busy: Backend.right-sizes-busy;
+                    searching: Backend.right-searching;
+                    search-banner: Backend.right-search-banner;
+                    close-menus-token: Backend.menu-close-token;
+                    menu-action(a) => { Backend.context-action(1, a); }
                 }
             }
         }
@@ -208,13 +275,53 @@ export component AppWindow inherits Window {
     keyboard_scope := FocusScope {
         init => { self.focus(); }
         capture-key-pressed(event) => {
-            if Backend.page == 0 && Backend.dialog == "" && !Backend.job-editing && !Backend.compare-open
-                    && !Backend.explorer-text-input-focused {
-                if event.text == Key.F2 {
+            if Backend.palette-open {
+                if event.text == Key.Escape {
+                    Backend.palette-close();
+                    EventResult.accept
+                } else {
+                    EventResult.reject
+                }
+            } else if Backend.treemap-open {
+                if event.text == Key.Escape {
+                    Backend.treemap-close();
+                    EventResult.accept
+                } else {
+                    EventResult.reject
+                }
+            } else if event.modifiers.control && (event.text == "k" || event.text == "K")
+                    && Backend.dialog == "" && !Backend.job-editing && !Backend.compare-open
+                    && !Backend.plan-open && !Backend.props-open {
+                Backend.palette-show();
+                EventResult.accept
+            } else if Backend.page == 0 && event.modifiers.control && (event.text == "t" || event.text == "T")
+                    && Backend.dialog == "" && !Backend.job-editing && !Backend.compare-open && !Backend.plan-open
+                    && !Backend.props-open && !Backend.explorer-text-input-focused && !Backend.filter-input-focused {
+                Backend.tab-new(Backend.active-side);
+                EventResult.accept
+            } else if Backend.page == 0 && event.modifiers.control && (event.text == "w" || event.text == "W")
+                    && Backend.dialog == "" && !Backend.job-editing && !Backend.compare-open && !Backend.plan-open
+                    && !Backend.props-open && !Backend.explorer-text-input-focused && !Backend.filter-input-focused {
+                Backend.tab-close(Backend.active-side, (Backend.active-side == 0 ? Backend.left-active-tab : Backend.right-active-tab));
+                EventResult.accept
+            } else if Backend.page == 0 && Backend.dialog == "" && !Backend.job-editing && !Backend.compare-open
+                    && !Backend.plan-open && !Backend.props-open && !Backend.explorer-text-input-focused
+                    && !Backend.filter-input-focused {
+                if event.text == Key.Escape {
+                    Backend.menu-close-token += 1;
+                    EventResult.accept
+                } else if event.text == Key.F2 {
                     Backend.rename-selected();
                     EventResult.accept
                 } else if event.text == Key.F5 {
-                    Backend.copy-selected(Backend.active-side == 0);
+                    if (event.modifiers.control) {
+                        Backend.pane-hard-refresh(Backend.active-side);
+                    } else {
+                        Backend.copy-selected(Backend.active-side == 0);
+                    }
+                    EventResult.accept
+                } else if event.modifiers.control && (event.text == "d" || event.text == "D") {
+                    Backend.pane-favorite-toggle(Backend.active-side);
                     EventResult.accept
                 } else if event.text == Key.F6 {
                     Backend.move-selected(Backend.active-side == 0);
@@ -392,6 +499,18 @@ export component AppWindow inherits Window {
         height: parent.height;
     }
     if Backend.compare-open: ComparePanel {
+        width: parent.width;
+        height: parent.height;
+    }
+    if Backend.props-open: PropertiesDialog {
+        width: parent.width;
+        height: parent.height;
+    }
+    if Backend.palette-open: PaletteDialog {
+        width: parent.width;
+        height: parent.height;
+    }
+    if Backend.treemap-open: TreemapDialog {
         width: parent.width;
         height: parent.height;
     }

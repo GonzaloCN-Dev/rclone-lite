@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(RcloneLite VERSION 1.7.0 LANGUAGES CXX RC)
+project(RcloneLite VERSION 1.8.0 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -49,6 +49,8 @@ add_executable(RcloneLite WIN32
     src/queue.cpp
     src/config_crypto.cpp
     src/rclone_manager.cpp
+    src/vfs.cpp
+    src/explorer_store.cpp
     resources/app.rc
 )
 
@@ -83,6 +85,11 @@ if(BUILD_TESTING)
         tests/queue_tests.cpp
         tests/config_crypto_tests.cpp
         tests/rclone_manager_tests.cpp
+        tests/vfs_cache_tests.cpp
+        tests/vfs_algo_tests.cpp
+        tests/tabs_tests.cpp
+        src/vfs.cpp
+        src/explorer_store.cpp
         src/daemon.cpp
         src/queue.cpp
         src/config_crypto.cpp
@@ -122,6 +129,7 @@ if(BUILD_TESTING)
         src/secrets.cpp
         src/slots.cpp
         src/store.cpp
+        src/vfs.cpp
     )
     set_target_properties(RcloneLiteRcloneIntegrationTests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
     target_include_directories(RcloneLiteRcloneIntegrationTests PRIVATE src)

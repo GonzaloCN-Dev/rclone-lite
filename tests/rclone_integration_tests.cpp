@@ -1,5 +1,6 @@
 #include "rclone.h"
 #include "slots.h"
+#include "vfs.h"
 #include "scheduler.h"
 #include "store.h"
 
@@ -333,6 +334,35 @@ int main()
         require(rl::run_due_jobs(run_store, rclone, rl::now_unix(), nullptr, 5000) == 0,
                 "due job executes once slot becomes available");
         require(fs::exists(fs::path(sched_dst) / L"sched_file.txt"), "scheduled job copied files after slot freed");
+    }
+
+    // Real rclone lsjson feeding BFS folder sizes and treemap, plus real hashsum.
+    {
+        const fs::path bs = root / L"bfs_real_src";
+        fs::create_directories(bs / L"sub1" / L"deep", ec);
+        fs::create_directories(bs / L"sub2", ec);
+        write_text(bs / L"top.txt", std::string(10, 'a'));
+        write_text(bs / L"sub1" / L"mid.bin", std::string(2000, 'b'));
+        write_text(bs / L"sub1" / L"deep" / L"leaf.bin", std::string(3000, 'c'));
+        write_text(bs / L"sub2" / L"other.log", std::string(500, 'd'));
+
+        rl::ListDirFn real_list = [&](const std::string &s, std::string &err) {
+            return rclone.list(s, &err);
+        };
+        std::atomic<bool> no_cancel{ false };
+        rl::WalkResult w = rl::bfs_walk_files(bs.string(), real_list, {}, 10000, &no_cancel);
+        require(!w.cancelled && !w.truncated && w.files.size() == 4,
+                "BFS with real rclone lsjson finds all 4 files across nested folders");
+        require(w.top_dir_bytes.at("sub1") == 5000 && w.top_dir_bytes.at("sub2") == 500,
+                "BFS with real rclone lsjson computes exact folder byte totals");
+
+        auto items = rl::tree_children_for_prefix(w.files, "");
+        auto cells = rl::squarify_layout(items, 0, 0, 1000, 560, 1100);
+        require(items.size() == 3 && cells.size() == 3, "treemap root aggregates into 1 file and 2 folder cells");
+
+        std::string h_err;
+        const std::string md5 = rclone.file_hash((bs / L"top.txt").string(), "MD5", h_err);
+        require(md5.size() == 32 && h_err.empty(), "Rclone::file_hash computes real MD5 via rclone hashsum");
     }
 
     run_rc_live_tests(exe);

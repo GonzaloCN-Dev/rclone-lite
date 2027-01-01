@@ -1,0 +1,100 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Backend } from "backend.slint";
+import { TextField, Sep } from "widgets.slint";
+
+export component PaletteDialog inherits Rectangle {
+    property <int> sel: 0;
+
+    background: Theme.scrim;
+    TouchArea { clicked => { Backend.palette-close(); } }
+
+    FocusScope {
+        width: parent.width;
+        height: parent.height;
+        capture-key-pressed(event) => {
+            if event.text == Key.Escape {
+                Backend.palette-close();
+                return EventResult.accept;
+            } else if event.text == Key.DownArrow {
+                root.sel = min(max(0, Backend.palette-items.length - 1), root.sel + 1);
+                return EventResult.accept;
+            } else if event.text == Key.UpArrow {
+                root.sel = max(0, root.sel - 1);
+                return EventResult.accept;
+            } else if event.text == Key.Return {
+                if Backend.palette-items.length > 0 {
+                    Backend.palette-run-id(Backend.palette-items[min(root.sel, Backend.palette-items.length - 1)].id);
+                }
+                return EventResult.accept;
+            }
+            return EventResult.reject;
+        }
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: 80px;
+            width: min(680px, parent.width - 60px);
+            height: min(540px, parent.height - 120px);
+            background: Theme.surface;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: Theme.border;
+            clip: true;
+            drop-shadow-blur: 30px;
+            drop-shadow-color: #00000080;
+            drop-shadow-offset-y: 8px;
+
+            TouchArea { }
+            VerticalLayout {
+                padding: 14px;
+                spacing: 10px;
+                pal_input := TextField {
+                    value: Backend.palette-query;
+                    placeholder: "Escribe un comando, remoto, trabajo o favorito…";
+                    edited(t) => { root.sel = 0; Backend.palette-query-changed(t); }
+                }
+                Sep { }
+                ListView {
+                    vertical-stretch: 1;
+                    for item[i] in Backend.palette-items: Rectangle {
+                        height: 50px;
+                        border-radius: 6px;
+                        background: i == root.sel ? Theme.selection : (row-ta.has-hover ? Theme.hover : transparent);
+                        VerticalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            padding-top: 6px;
+                            spacing: 2px;
+                            Text {
+                                text: item.title;
+                                font-size: 13px;
+                                font-weight: 600;
+                                color: Theme.text;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: item.hint;
+                                font-size: 11px;
+                                color: Theme.text-dim;
+                                overflow: elide;
+                            }
+                        }
+                        row-ta := TouchArea {
+                            mouse-cursor: MouseCursor.pointer;
+                            clicked => { Backend.palette-run-id(item.id); }
+                        }
+                    }
+                }
+                Text {
+                    text: "Enter ejecutar · ↑↓ navegar · Esc cerrar";
+                    font-size: 10px;
+                    color: Theme.text-faint;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+    }
+
+    init => { pal_input.focus_input(); }
+}

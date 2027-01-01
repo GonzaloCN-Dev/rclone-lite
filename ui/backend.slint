@@ -1,4 +1,4 @@
-import { FileRow, RemoteRow, TransferRow, CompareRow, JobRow, HistoryRow, MountRow, LogRow, FieldRow, JobForm, MountForm, PlanRow } from "types.slint";
+import { FileRow, RemoteRow, TransferRow, CompareRow, JobRow, HistoryRow, MountRow, LogRow, FieldRow, JobForm, MountForm, PlanRow, CommandRow, TreeCellRow, TreeItemRow } from "types.slint";
 
 export global Backend {
     in-out property <int> page: 0;
@@ -41,6 +41,74 @@ export global Backend {
     callback pane-select-all(int);
     callback pane-sort(int, string);
     callback pane-browse(int);
+    callback pane-forward(int);
+    callback pane-hard-refresh(int);
+
+    in property <[string]> left-tabs;
+    in property <[string]> right-tabs;
+    in property <int> left-active-tab: 0;
+    in property <int> right-active-tab: 0;
+    callback tab-select(int, int);
+    callback tab-new(int);
+    callback tab-close(int, int);
+
+    in property <[string]> favorites;
+    callback pane-favorite-toggle(int);
+    callback fav-open(int);
+    callback fav-remove(int);
+
+    in-out property <string> left-filter-text;
+    in-out property <string> right-filter-text;
+    in-out property <bool> filter-input-focused: false;
+    callback pane-filter-changed(int, string);
+    in property <bool> left-searching: false;
+    in property <bool> right-searching: false;
+    in property <string> left-search-banner: "";
+    in property <string> right-search-banner: "";
+    callback pane-recursive-search(int, string);
+    callback pane-exit-search(int);
+    callback pane-cancel-search(int);
+    in property <bool> left-sizes-busy: false;
+    in property <bool> right-sizes-busy: false;
+    callback pane-calc-sizes(int);
+    callback pane-cancel-sizes(int);
+    callback pane-context-select(int, int);
+    callback context-action(int, string);
+    in property <int> menu-close-token: 0;
+
+    in property <bool> props-open: false;
+    in property <string> props-name: "";
+    in property <string> props-path: "";
+    in property <string> props-type: "";
+    in property <string> props-size: "";
+    in property <string> props-date: "";
+    in property <string> props-hash: "";
+    in property <bool> props-hash-busy: false;
+    callback props-close();
+    callback props-request-hash(string);
+    callback props-copy-hash();
+
+    in property <bool> palette-open: false;
+    in property <[CommandRow]> palette-items;
+    in-out property <string> palette-query: "";
+    callback palette-show();
+    callback palette-close();
+    callback palette-query-changed(string);
+    callback palette-run-id(string);
+
+    in property <bool> treemap-open: false;
+    in property <bool> treemap-busy: false;
+    in property <string> treemap-title: "";
+    in property <string> treemap-status: "";
+    in property <string> treemap-crumbs: "";
+    in property <[TreeCellRow]> treemap-cells;
+    in property <[TreeItemRow]> treemap-top-items;
+    callback treemap-open-pane(int);
+    callback treemap-close();
+    callback treemap-cancel();
+    callback treemap-drill(string);
+    callback treemap-up();
+    callback treemap-open-in-pane();
 
     callback copy-selected(bool);
     callback move-selected(bool);

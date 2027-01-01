@@ -590,6 +590,41 @@ component FilterChip inherits Rectangle {
     TouchArea { mouse-cursor: pointer; clicked => { root.toggled(); } }
 }
 
+export component PropertiesDialog inherits Modal {
+    title: "Propiedades y huella digital";
+    dlg-width: 620px;
+    close => { Backend.props-close(); }
+    VerticalLayout {
+        padding: 20px;
+        spacing: 10px;
+        Text { text: "Nombre: " + Backend.props-name; font-size: 14px; font-weight: 700; color: Theme.text; wrap: word-wrap; }
+        Text { text: "Ruta: " + Backend.props-path; font-family: "Consolas"; font-size: 11px; color: Theme.text-dim; wrap: word-wrap; }
+        HorizontalLayout {
+            spacing: 16px;
+            Text { text: "Tipo: " + Backend.props-type; font-size: 12px; color: Theme.text; }
+            Text { text: "Tamaño: " + Backend.props-size; font-size: 12px; color: Theme.text; }
+        }
+        Text { text: "Modificado: " + Backend.props-date; font-size: 12px; color: Theme.text-dim; }
+        Sep { }
+        Text {
+            text: Backend.props-hash == "" ? "Huella (hash) no calculada. Puedes pedirla al proveedor:" : Backend.props-hash;
+            font-family: "Consolas";
+            font-size: 12px;
+            color: Theme.text;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Btn { text: "Calcular MD5"; compact: true; enabled: !Backend.props-hash-busy; clicked => { Backend.props-request-hash("MD5"); } }
+            Btn { text: "Calcular SHA-1"; compact: true; enabled: !Backend.props-hash-busy; clicked => { Backend.props-request-hash("SHA1"); } }
+            Btn { text: "Copiar hash"; compact: true; kind: "ghost"; enabled: Backend.props-hash != "" && !Backend.props-hash-busy; clicked => { Backend.props-copy-hash(); } }
+            Rectangle { horizontal-stretch: 1; }
+            Btn { text: "Cerrar"; kind: "primary"; compact: true; clicked => { Backend.props-close(); } }
+        }
+        Rectangle { height: 4px; }
+    }
+}
+
 export component ComparePanel inherits Modal {
     title: "Comparar carpetas";
     dlg-width: 980px;

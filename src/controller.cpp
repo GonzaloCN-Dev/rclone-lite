@@ -3,6 +3,9 @@
 #include "daemon.h"
 #include "diagnostics.h"
 #include "config_crypto.h"
+#include "explorer_store.h"
+#include "vfs.h"
+#include "close_policy.h"
 #include "queue.h"
 #include "rc.h"
 #include "rclone_manager.h"
@@ -70,6 +73,14 @@ void spawn(F f)
             rl::plat::log_error("Excepción desconocida en un hilo de trabajo");
         }
     }).detach();
+}
+
+void stop_walk(const std::shared_ptr<std::atomic<bool>> &flag, const std::shared_ptr<ProcessHandle> &proc)
+{
+    if (flag)
+        flag->store(true);
+    if (proc)
+        proc->kill();
 }
 
 slint::SharedString S(const std::string &s)
@@ -170,6 +181,7 @@ struct PendingTask {
 };
 
 struct PaneState {
+    std::string id = new_id();
     std::string remote; // empty => local disk
     std::string path;
     std::vector<Entry> entries;
@@ -177,10 +189,26 @@ struct PaneState {
     int anchor = -1;
     std::string sort_key = "name";
     bool sort_asc = true;
-    std::vector<std::pair<std::string, std::string>> back;
+    NavHistory hist;
     int gen = 0;
+    bool loaded_once = false;
     bool loading = false;
     std::string error;
+    std::map<std::string, int64_t> dir_sizes;
+    std::string filter_text;
+    std::vector<Entry> all_entries;
+    bool searching = false;
+    std::string search_query;
+    std::string search_banner;
+    std::string last_search_query;
+    std::shared_ptr<std::atomic<bool>> search_cancel;
+    std::shared_ptr<ProcessHandle> search_proc;
+    int search_gen = 0;
+    bool search_busy = false;
+    bool sizes_busy = false;
+    int size_gen = 0;
+    std::shared_ptr<std::atomic<bool>> sizes_cancel;
+    std::shared_ptr<ProcessHandle> size_proc;
     std::shared_ptr<slint::VectorModel<FileRow>> model = std::make_shared<slint::VectorModel<FileRow>>();
 
     bool drives_view() const { return remote.empty() && path.empty(); }
@@ -283,12 +311,34 @@ private:
     int remote_index_of(const std::string &remote) const;
     void sync_pane_header(int side);
     void navigate(int side, const std::string &remote, const std::string &path, bool push_history = true);
-    void load(int side);
+    void load(int side, bool force = false);
     void sort_entries(PaneState &p);
     void rebuild_model(int side);
     void apply_selection(int side);
     void update_summary(int side);
-    void refresh_pane(int side) { load(side); }
+    void refresh_pane(int side) { dir_cache_.invalidate_prefix(cur(side).spec()); load(side, true); }
+    PaneState &cur(int side);
+    const PaneState &cur(int side) const;
+    std::shared_ptr<PaneState> find_tab(int side, const std::string &tab_id) const;
+    void init_tabs_from_store();
+    void apply_location(int side, const std::string &remote, const std::string &path);
+    void rebuild_tab_model(int side, PaneState &p);
+    void sync_tab_active_ui(int side);
+    void refresh_tab_bar(int side);
+    void switch_to_active_tab(int side);
+    void refresh_favorites_ui();
+    void save_explorer_tabs() const;
+    void apply_pane_filter(int side);
+    void refresh_specific_tab(int side, const std::string &tab_id, const std::string &invalidate_spec = "");
+    void toggle_favorite(int side);
+    void start_folder_sizes(int side);
+    void start_recursive_search(int side, const std::string &query);
+    void show_palette();
+    void refresh_palette_model();
+    void run_palette_command(const std::string &id);
+    void open_treemap(int side);
+    void start_treemap_scan();
+    void rebuild_treemap_view();
     void pane_click(int side, int row, bool ctrl, bool shift);
     void pane_open(int side, int row);
     void pane_remote(int side, int index);
@@ -383,7 +433,12 @@ private:
 
     std::vector<RemoteInfo> remotes_;
     std::vector<std::string> remote_names_; // index 0 = local disk
-    PaneState pane_[2];
+    TabCollection tab_cols_;
+    std::map<std::string, std::shared_ptr<PaneState>> tab_map_;
+    std::vector<FavoriteItem> favorites_;
+    std::shared_ptr<slint::VectorModel<slint::SharedString>> left_tabs_model_ = std::make_shared<slint::VectorModel<slint::SharedString>>();
+    std::shared_ptr<slint::VectorModel<slint::SharedString>> right_tabs_model_ = std::make_shared<slint::VectorModel<slint::SharedString>>();
+    std::shared_ptr<slint::VectorModel<slint::SharedString>> fav_model_ = std::make_shared<slint::VectorModel<slint::SharedString>>();
 
     std::vector<std::shared_ptr<Task>> tasks_;
     std::shared_ptr<slint::VectorModel<TransferRow>> active_model_ = std::make_shared<slint::VectorModel<TransferRow>>();
@@ -394,11 +449,26 @@ private:
     int running_tasks_ = 0;
     bool queue_paused_ = false;
     RcdDaemon daemon_;
+    DirCache dir_cache_;
     std::string session_config_pass_;
     bool managed_dl_busy_ = false;
     std::string daemon_signature_;
     bool daemon_signature_valid_ = false;
     bool pending_daemon_apply_ = false;
+    std::string props_spec_;
+    int props_gen_ = 0;
+    std::string palette_query_;
+    std::shared_ptr<slint::VectorModel<CommandRow>> palette_model_ = std::make_shared<slint::VectorModel<CommandRow>>();
+    std::shared_ptr<slint::VectorModel<TreeCellRow>> tm_cells_model_ = std::make_shared<slint::VectorModel<TreeCellRow>>();
+    std::shared_ptr<slint::VectorModel<TreeItemRow>> tm_top_model_ = std::make_shared<slint::VectorModel<TreeItemRow>>();
+    std::string tm_root_spec_, tm_focus_rel_;
+    int tm_side_ = 0;
+    std::atomic<uint64_t> tm_gen_ { 0 };
+    std::shared_ptr<std::atomic<bool>> tm_cancel_;
+    std::shared_ptr<ProcessHandle> tm_proc_;
+    std::vector<Entry> tm_files_;
+    int64_t tm_total_bytes_ = 0, tm_dirs_visited_ = 0;
+    bool tm_partial_ = false;
     std::map<std::string, std::function<void()>> retry_actions_;
     std::shared_ptr<PlanCollector> last_plan_;
     std::shared_ptr<slint::VectorModel<PlanRow>> plan_rows_ = std::make_shared<slint::VectorModel<PlanRow>>();
@@ -808,18 +878,29 @@ void Controller::apply_remotes(std::vector<RemoteInfo> list)
     refresh_remote_rows();
 
     for (int side = 0; side < 2; ++side) {
-        auto &p = pane_[side];
-        bool exists = p.remote.empty();
-        for (auto &r : remotes_)
-            if (r.name == p.remote)
-                exists = true;
-        if (!exists) {
-            p.remote.clear();
-            p.path.clear();
-            p.entries.clear();
+        for (const auto &tid : tab_cols_.ids(side)) {
+            auto it = tab_map_.find(tid);
+            if (it == tab_map_.end())
+                continue;
+            auto &p = *it->second;
+            bool exists = p.remote.empty();
+            for (auto &r : remotes_)
+                if (r.name == p.remote)
+                    exists = true;
+            if (!exists) {
+                p.remote.clear();
+                p.path.clear();
+                p.entries.clear();
+                p.all_entries.clear();
+                p.loaded_once = false;
+            }
         }
-        sync_pane_header(side);
+        sync_tab_active_ui(side);
+        refresh_tab_bar(side);
+        if (cur(side).drives_view())
+            load(side, false);
     }
+    save_explorer_tabs();
 }
 
 // ------------------------------------------------------------------ explorer
@@ -834,9 +915,84 @@ int Controller::remote_index_of(const std::string &remote) const
     return 0;
 }
 
+PaneState &Controller::cur(int side)
+{
+    side = (side == 1) ? 1 : 0;
+    std::string id = tab_cols_.active_id(side);
+    auto it = tab_map_.find(id);
+    if (it != tab_map_.end())
+        return *it->second;
+    auto ps = std::make_shared<PaneState>();
+    if (id.empty() || tab_cols_.index_of_id(side, id) < 0) {
+        if (tab_cols_.count(side) == 0) {
+            std::vector<std::string> ids { ps->id };
+            tab_cols_.set_tabs(side, ids, 0);
+        } else {
+            auto ids = tab_cols_.ids(side);
+            ids[tab_cols_.active_index(side)] = ps->id;
+            tab_cols_.set_tabs(side, ids, static_cast<int>(tab_cols_.active_index(side)));
+        }
+    }
+    tab_map_[ps->id] = ps;
+    return *ps;
+}
+
+const PaneState &Controller::cur(int side) const
+{
+    side = (side == 1) ? 1 : 0;
+    auto it = tab_map_.find(tab_cols_.active_id(side));
+    if (it != tab_map_.end())
+        return *it->second;
+    static const PaneState kFallback {};
+    return kFallback;
+}
+
+std::shared_ptr<PaneState> Controller::find_tab(int side, const std::string &tab_id) const
+{
+    if (side != 0 && side != 1)
+        return nullptr;
+    if (tab_cols_.index_of_id(side, tab_id) < 0)
+        return nullptr;
+    auto it = tab_map_.find(tab_id);
+    return it != tab_map_.end() ? it->second : nullptr;
+}
+
+void Controller::init_tabs_from_store()
+{
+    tab_map_.clear();
+    favorites_.clear();
+    ExplorerSavedState saved;
+    if (load_explorer_state(saved)) {
+        favorites_ = saved.favorites;
+        for (int side = 0; side < 2; ++side) {
+            const auto &stabs = side == 0 ? saved.left_tabs : saved.right_tabs;
+            std::vector<std::string> ids;
+            for (const auto &st : stabs) {
+                auto ps = std::make_shared<PaneState>();
+                ps->remote = st.remote;
+                ps->path = st.path;
+                tab_map_[ps->id] = ps;
+                ids.push_back(ps->id);
+            }
+            tab_cols_.set_tabs(side, ids, side == 0 ? saved.left_active : saved.right_active);
+        }
+        return;
+    }
+    for (int side = 0; side < 2; ++side) {
+        auto ps = std::make_shared<PaneState>();
+        ps->remote.clear();
+        if (side == 0) {
+            ps->path = plat::user_profile();
+            std::replace(ps->path.begin(), ps->path.end(), '\\', '/');
+        }
+        tab_map_[ps->id] = ps;
+        tab_cols_.set_tabs(side, { ps->id }, 0);
+    }
+}
+
 void Controller::sync_pane_header(int side)
 {
-    auto &p = pane_[side];
+    auto &p = cur(side);
     int idx = remote_index_of(p.remote);
     if (side == 0) {
         B().set_left_remote_index(idx);
@@ -847,19 +1003,47 @@ void Controller::sync_pane_header(int side)
     }
 }
 
-void Controller::navigate(int side, const std::string &remote, const std::string &path, bool push_history)
+void Controller::apply_location(int side, const std::string &remote, const std::string &path)
 {
-    auto &p = pane_[side];
-    if (push_history && (p.remote != remote || p.path != path || p.entries.empty()))
-        p.back.push_back({ p.remote, p.path });
-    if (p.back.size() > 100)
-        p.back.erase(p.back.begin());
+    auto &p = cur(side);
+    if (p.sizes_busy) {
+        stop_walk(p.sizes_cancel, p.size_proc);
+        if (side == 0) B().set_left_sizes_busy(false); else B().set_right_sizes_busy(false);
+    }
+    stop_walk(p.sizes_cancel, p.size_proc);
+    stop_walk(p.search_cancel, p.search_proc);
+    ++p.size_gen;
+    ++p.search_gen;
+    p.sizes_busy = false;
+    p.search_busy = false;
+    p.searching = false;
+    if (side == 0) {
+        B().set_left_searching(false);
+        B().set_left_search_banner(S(""));
+        B().set_left_filter_text(S(""));
+    } else {
+        B().set_right_searching(false);
+        B().set_right_search_banner(S(""));
+        B().set_right_filter_text(S(""));
+    }
     p.remote = remote;
     p.path = path;
     p.selected.clear();
     p.anchor = -1;
+    p.dir_sizes.clear();
+    p.filter_text.clear();
     sync_pane_header(side);
-    load(side);
+    refresh_tab_bar(side);
+    load(side, false);
+    save_explorer_tabs();
+}
+
+void Controller::navigate(int side, const std::string &remote, const std::string &path, bool push_history)
+{
+    auto &p = cur(side);
+    if (push_history)
+        p.hist.push({ p.remote, p.path });
+    apply_location(side, remote, path);
 }
 
 void Controller::sort_entries(PaneState &p)
@@ -870,10 +1054,15 @@ void Controller::sort_entries(PaneState &p)
         if (a.is_dir != b.is_dir)
             return a.is_dir;
         int c = 0;
-        if (key == "size")
-            c = a.size < b.size ? -1 : a.size > b.size ? 1 : 0;
-        else if (key == "date")
+        if (key == "size") {
+            const int64_t sa = a.is_dir && p.dir_sizes.count(a.name) ? p.dir_sizes.at(a.name) : a.size;
+            const int64_t sb = b.is_dir && p.dir_sizes.count(b.name) ? p.dir_sizes.at(b.name) : b.size;
+            c = sa < sb ? -1 : sa > sb ? 1 : 0;
+        } else if (key == "date")
             c = a.modtime < b.modtime ? -1 : a.modtime > b.modtime ? 1 : 0;
+        else if (key == "type")
+            c = entry_type_label(a.name, a.is_dir) < entry_type_label(b.name, b.is_dir)
+                    ? -1 : entry_type_label(a.name, a.is_dir) > entry_type_label(b.name, b.is_dir) ? 1 : 0;
         if (c == 0) {
             std::string la = lower(a.name), lb = lower(b.name);
             c = la < lb ? -1 : la > lb ? 1 : 0;
@@ -883,27 +1072,42 @@ void Controller::sort_entries(PaneState &p)
     });
 }
 
-void Controller::rebuild_model(int side)
+void Controller::apply_pane_filter(int side)
 {
-    auto &p = pane_[side];
+    auto &p = cur(side);
+    p.entries = filter_visible_entries(p.all_entries, p.filter_text, p.selected);
+    sort_entries(p);
+    rebuild_tab_model(side, p);
+}
+
+void Controller::rebuild_tab_model(int side, PaneState &p)
+{
     std::vector<FileRow> rows;
     rows.reserve(p.entries.size());
     for (auto &e : p.entries) {
         FileRow r;
         r.name = S(e.name);
-        r.size = S(e.is_dir ? "" : format_size(e.size));
+        r.size = S(e.is_dir ? (p.dir_sizes.count(e.name) ? format_size(p.dir_sizes[e.name]) : std::string("—"))
+                            : format_size(e.size));
         r.date = S(format_date(e.modtime));
         r.is_dir = e.is_dir;
         r.selected = p.selected.count(e.name) > 0;
+        r.type = S(entry_type_label(e.name, e.is_dir));
         rows.push_back(std::move(r));
     }
     p.model->set_vector(std::move(rows));
-    update_summary(side);
+    if (&p == &cur(side))
+        update_summary(side);
+}
+
+void Controller::rebuild_model(int side)
+{
+    rebuild_tab_model(side, cur(side));
 }
 
 void Controller::apply_selection(int side)
 {
-    auto &p = pane_[side];
+    auto &p = cur(side);
     for (size_t i = 0; i < p.entries.size(); ++i) {
         bool sel = p.selected.count(p.entries[i].name) > 0;
         auto row = p.model->row_data(i);
@@ -918,7 +1122,7 @@ void Controller::apply_selection(int side)
 
 void Controller::update_summary(int side)
 {
-    auto &p = pane_[side];
+    auto &p = cur(side);
     int dirs = 0, files = 0;
     int64_t total = 0, sel_size = 0;
     int sel = 0;
@@ -935,6 +1139,8 @@ void Controller::update_summary(int side)
         s = std::to_string(dirs) + " unidades";
     else
         s = std::to_string(dirs) + " carpetas, " + std::to_string(files) + " archivos · " + format_size(total);
+    if (p.searching)
+        s = "Búsqueda · " + std::to_string(files) + " resultados";
     if (sel > 0)
         s += "   |   " + std::to_string(sel) + " seleccionados" + (sel_size ? " (" + format_size(sel_size) + ")" : "");
     if (side == 0)
@@ -943,13 +1149,605 @@ void Controller::update_summary(int side)
         B().set_right_summary(S(s));
 }
 
-void Controller::load(int side)
+void Controller::refresh_tab_bar(int side)
 {
-    auto &p = pane_[side];
-    int gen = ++p.gen;
+    std::vector<slint::SharedString> titles;
+    auto model = side == 0 ? left_tabs_model_ : right_tabs_model_;
+    for (const auto &tid : tab_cols_.ids(side)) {
+        auto it = tab_map_.find(tid);
+        if (it != tab_map_.end())
+            titles.push_back(S(short_tab_title(it->second->remote, it->second->path)));
+    }
+    model->set_vector(titles);
+    if (side == 0)
+        B().set_left_active_tab(static_cast<int>(tab_cols_.active_index(0)));
+    else
+        B().set_right_active_tab(static_cast<int>(tab_cols_.active_index(1)));
+}
+
+void Controller::sync_tab_active_ui(int side)
+{
+    auto &p = cur(side);
+    sync_pane_header(side);
+    if (side == 0) {
+        B().set_left_loading(p.loading);
+        B().set_left_error(S(p.error));
+        B().set_left_sort_key(S(p.sort_key));
+        B().set_left_sort_asc(p.sort_asc);
+        B().set_left_filter_text(S(p.filter_text));
+        B().set_left_searching(p.searching);
+        B().set_left_search_banner(S(p.search_banner));
+        B().set_left_sizes_busy(p.sizes_busy);
+        B().set_left_files(p.model);
+    } else {
+        B().set_right_loading(p.loading);
+        B().set_right_error(S(p.error));
+        B().set_right_sort_key(S(p.sort_key));
+        B().set_right_sort_asc(p.sort_asc);
+        B().set_right_filter_text(S(p.filter_text));
+        B().set_right_searching(p.searching);
+        B().set_right_search_banner(S(p.search_banner));
+        B().set_right_sizes_busy(p.sizes_busy);
+        B().set_right_files(p.model);
+    }
+    rebuild_tab_model(side, p);
+}
+
+void Controller::switch_to_active_tab(int side)
+{
+    B().set_active_side(side);
+    auto &p = cur(side);
+    sync_tab_active_ui(side);
+    refresh_tab_bar(side);
+    save_explorer_tabs();
+    // load() serves fresh TTL cache instantly from memory (0 network) and refreshes stale/invalidated views.
+    (void)p.loaded_once;
+    load(side, false);
+}
+
+void Controller::refresh_favorites_ui()
+{
+    std::vector<slint::SharedString> labels;
+    for (const auto &f : favorites_)
+        labels.push_back(S(f.label));
+    fav_model_->set_vector(labels);
+}
+
+void Controller::save_explorer_tabs() const
+{
+    ExplorerSavedState s;
+    auto collect = [&](int side, std::vector<SavedTab> &out) {
+        for (const auto &tid : tab_cols_.ids(side)) {
+            auto it = tab_map_.find(tid);
+            if (it != tab_map_.end())
+                out.push_back({ it->second->remote, it->second->path });
+        }
+    };
+    collect(0, s.left_tabs);
+    collect(1, s.right_tabs);
+    s.left_active = static_cast<int>(tab_cols_.active_index(0));
+    s.right_active = static_cast<int>(tab_cols_.active_index(1));
+    s.favorites = favorites_;
+    save_explorer_state(s);
+}
+
+void Controller::start_recursive_search(int side, const std::string &query)
+{
+    const std::string q = trim(query);
+    auto &p = cur(side);
+    if (q.empty()) {
+        toast("Escribe texto en el filtro para buscar en la carpeta y sus subcarpetas.", true);
+        return;
+    }
+    if (p.drives_view() || p.spec().empty()) {
+        toast("Abre una carpeta concreta para buscar en ella.", true);
+        return;
+    }
+    stop_walk(p.search_cancel, p.search_proc);
+
+    auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
+    auto proc_handle = std::make_shared<ProcessHandle>();
+    p.search_cancel = cancel_flag;
+    p.search_proc = proc_handle;
+    const int sgen = ++p.search_gen;
+    const std::string tab_id = p.id;
+    const std::string spec = p.spec();
+
+    auto walk_rc = std::make_shared<Rclone>();
+    walk_rc->set_executable(rc_.executable());
+    walk_rc->set_config_path(rc_.config_path());
+    walk_rc->set_config_pass(rc_.config_pass());
+
+    p.searching = true;
+    p.search_busy = true;
+    p.search_query = q;
+    p.last_search_query = q;
+    p.search_banner = "Buscando en subcarpetas de " + spec + "…";
+    p.loading = true;
     p.error.clear();
-    auto set_state = [this, side](bool loading, const std::string &err) {
-        pane_[side].loading = loading;
+
+    if (tab_id == tab_cols_.active_id(side)) {
+        if (side == 0) {
+            B().set_left_searching(true);
+            B().set_left_search_banner(S(p.search_banner));
+            B().set_left_loading(true);
+        } else {
+            B().set_right_searching(true);
+            B().set_right_search_banner(S(p.search_banner));
+            B().set_right_loading(true);
+        }
+    }
+
+    spawn([this, side, tab_id, sgen, spec, q, cancel_flag, proc_handle, walk_rc] {
+        WalkPermit permit(global_walk_limiter_state(), *cancel_flag, 60000);
+        if (!permit.acquired()) {
+            post([this, side, tab_id, sgen] {
+                auto tp = find_tab(side, tab_id);
+                if (!tp || tp->search_gen != sgen)
+                    return;
+                tp->loading = false;
+                tp->search_busy = false;
+                if (tab_id == tab_cols_.active_id(side)) {
+                    if (side == 0) { B().set_left_loading(false); B().set_left_search_banner(S("Demasiados escaneos en curso; inténtalo en unos segundos.")); }
+                    else { B().set_right_loading(false); B().set_right_search_banner(S("Demasiados escaneos en curso; inténtalo en unos segundos.")); }
+                }
+            });
+            return;
+        }
+        ListDirFn list_fn = [walk_rc, proc_handle](const std::string &s, std::string &err) {
+            return walk_rc->list_cancellable(s, proc_handle.get(), 30000, &err);
+        };
+        auto last_ms = std::make_shared<std::atomic<int64_t>>(0);
+        WalkResult wr = bfs_walk_files(spec, list_fn, [q](const std::string &n) { return name_matches_text(n, q); },
+                                       100000, cancel_flag.get(), [this, side, tab_id, sgen, last_ms](const WalkProgress &prog) {
+            const int64_t now = now_unix_ms();
+            if (now - last_ms->load() < 500)
+                return;
+            last_ms->store(now);
+            const std::string banner = "Buscando en subcarpetas… " + std::to_string(prog.dirs_visited) +
+                                       " carpetas · " + std::to_string(prog.files_seen) + " archivos revisados";
+            post([this, side, tab_id, sgen, banner] {
+                auto tp = find_tab(side, tab_id);
+                if (!tp || tp->search_gen != sgen || !tp->search_busy || tab_id != tab_cols_.active_id(side))
+                    return;
+                if (side == 0) B().set_left_search_banner(S(banner)); else B().set_right_search_banner(S(banner));
+            });
+        });
+        post([this, side, tab_id, sgen, spec, q, wr = std::move(wr)]() mutable {
+            auto tp = find_tab(side, tab_id);
+            if (!tp || tp->search_gen != sgen)
+                return;
+            tp->loading = false;
+            tp->search_busy = false;
+            tp->searching = true;
+            tp->search_query = q;
+            tp->last_search_query = q;
+            tp->filter_text.clear();
+            tp->selected.clear();
+            tp->anchor = -1;
+            tp->all_entries = std::move(wr.files);
+            tp->entries = tp->all_entries;
+            sort_entries(*tp);
+            std::string banner = (wr.cancelled ? "Búsqueda cancelada (parcial) en " : "Resultados en ") + spec +
+                                 " · " + std::to_string(tp->all_entries.size()) + " archivos encontrados";
+            if (wr.truncated)
+                banner += " (límite alcanzado)";
+            tp->search_banner = banner;
+            rebuild_tab_model(side, *tp);
+            if (tab_id == tab_cols_.active_id(side)) {
+                if (side == 0) {
+                    B().set_left_loading(false);
+                    B().set_left_error(S(""));
+                    B().set_left_filter_text(S(""));
+                    B().set_left_searching(true);
+                    B().set_left_search_banner(S(banner));
+                } else {
+                    B().set_right_loading(false);
+                    B().set_right_error(S(""));
+                    B().set_right_filter_text(S(""));
+                    B().set_right_searching(true);
+                    B().set_right_search_banner(S(banner));
+                }
+                update_summary(side);
+            }
+        });
+    });
+}
+void Controller::refresh_specific_tab(int side, const std::string &tab_id, const std::string &invalidate_spec)
+{
+    if (!invalidate_spec.empty())
+        dir_cache_.invalidate_prefix(invalidate_spec);
+    auto tp = find_tab(side, tab_id);
+    if (!tp)
+        return;
+    dir_cache_.invalidate_prefix(tp->spec());
+    if (tp->id == tab_cols_.active_id(side)) {
+        tp->loaded_once = true;
+        load(side, true);
+    } else {
+        tp->loaded_once = false;
+    }
+}
+
+void Controller::toggle_favorite(int side)
+{
+    B().set_active_side(side);
+    auto &p = cur(side);
+    auto it = std::find_if(favorites_.begin(), favorites_.end(), [&](const FavoriteItem &f) {
+        return f.remote == p.remote && f.path == p.path;
+    });
+    if (it != favorites_.end()) {
+        favorites_.erase(it);
+        toast("Favorito eliminado.");
+    } else {
+        if (favorites_.size() >= 50) {
+            toast("Límite de 50 favoritos alcanzado.", true);
+            return;
+        }
+        FavoriteItem f;
+        f.remote = p.remote;
+        f.path = p.path;
+        f.label = short_tab_title(p.remote, p.path);
+        favorites_.push_back(f);
+        toast("Carpeta añadida a Favoritos.");
+    }
+    refresh_favorites_ui();
+    save_explorer_tabs();
+}
+
+void Controller::show_palette()
+{
+    palette_query_.clear();
+    B().set_palette_query(S(""));
+    B().set_palette_open(true);
+    B().set_explorer_text_input_focused(false);
+    refresh_palette_model();
+}
+
+void Controller::refresh_palette_model()
+{
+    std::vector<CommandItem> all;
+    const char *pages[] = { "Explorador", "Remotos", "Trabajos", "Montajes", "Historial", "Ajustes" };
+    for (int i = 0; i < 6; ++i)
+        all.push_back({ "page." + std::to_string(i), std::string("Ir a ") + pages[i], "Cambiar de sección", 80 });
+
+    all.push_back({ "act.tab_new", "Nueva pestaña en el panel activo", "Abre otra carpeta sin perder la actual (Ctrl+T)", 95 });
+    all.push_back({ "act.tab_close", "Cerrar pestaña actual del panel activo", "Atajo Ctrl+W", 60 });
+    all.push_back({ "act.sizes", "Calcular tamaños de carpetas del panel activo", "Escaneo recursivo con progreso", 90 });
+    all.push_back({ "act.fav", "Marcar o desmarcar carpeta actual en Favoritos", "Atajo Ctrl+D", 85 });
+    all.push_back({ "act.refresh", "Actualizar carpeta ignorando la caché", "Atajo Ctrl+F5", 88 });
+    all.push_back({ "act.copy", "Copiar selección al otro panel", "Atajo F5", 70 });
+    all.push_back({ "act.move", "Mover selección al otro panel", "Atajo F6", 70 });
+    all.push_back({ "act.new_folder", "Carpeta nueva en el panel activo", "Atajo F7", 65 });
+    all.push_back({ "act.rename", "Renombrar elemento seleccionado", "Atajo F2", 65 });
+    all.push_back({ "act.delete", "Eliminar selección (con confirmación)", "Atajo F8", 50 });
+    all.push_back({ "act.compare", "Comparar carpetas de ambos paneles", "Abre la vista de comparación", 65 });
+    all.push_back({ "act.sync", "Crear trabajo de sincronización", "Asistente de trabajos con vista previa", 65 });
+    all.push_back({ "act.queue_pause", "Pausar o reanudar la cola de transferencias", "Las tareas en marcha continúan", 60 });
+    all.push_back({ "act.updates", "Buscar actualizaciones de Rclone Lite", "Comprobar en GitHub si hay versión nueva", 50 });
+    all.push_back({ "cmd.ls_active", "Copiar comando PowerShell para listar carpeta del panel activo", "Copia el comando al portapapeles", 45 });
+    all.push_back({ "tm.left", "Abrir mapa de ocupación (Treemap) del panel izquierdo", "Visualiza qué carpetas ocupan más espacio", 66 });
+    all.push_back({ "tm.right", "Abrir mapa de ocupación (Treemap) del panel derecho", "Visualiza qué carpetas ocupan más espacio", 66 });
+
+    for (const auto &r : remotes_) {
+        all.push_back({ "remL." + r.name, "Abrir remoto " + r.name + " en panel izquierdo", "Ir a la raíz del remoto", 60 });
+        all.push_back({ "remR." + r.name, "Abrir remoto " + r.name + " en panel derecho", "Ir a la raíz del remoto", 60 });
+    }
+    for (const auto &j : store_.jobs) {
+        all.push_back({ "jrun." + j.id, "Ejecutar trabajo: " + j.name, j.source + "  →  " + (j.destinations.empty() ? std::string() : j.destinations.front()), 55 });
+        all.push_back({ "jsim." + j.id, "Simular trabajo (dry-run): " + j.name, "Vista previa de cambios sin modificar archivos", 48 });
+    }
+    for (size_t i = 0; i < favorites_.size(); ++i)
+        all.push_back({ "fav." + std::to_string(i), "Ir a favorito: " + favorites_[i].label,
+                       favorites_[i].remote.empty() ? favorites_[i].path : favorites_[i].remote + ":" + favorites_[i].path, 58 });
+
+    auto ranked = rank_commands(all, palette_query_, 40);
+    std::vector<CommandRow> rows;
+    for (const auto &it : ranked)
+        rows.push_back({ S(it.id), S(it.title), S(it.hint) });
+    palette_model_->set_vector(std::move(rows));
+}
+
+void Controller::run_palette_command(const std::string &id)
+{
+    B().set_palette_open(false);
+    palette_query_.clear();
+    B().set_palette_query(S(""));
+    B().set_explorer_text_input_focused(false);
+
+    const int side = B().get_active_side();
+    auto prefix = [&](const char *p) { return id.rfind(p, 0) == 0; };
+
+    if (prefix("page.")) {
+        const int pg = std::atoi(id.c_str() + 5);
+        if (pg >= 0 && pg <= 5)
+            B().set_page(pg);
+    } else if (prefix("remL.")) {
+        const std::string name = id.substr(5);
+        navigate(0, name, "");
+        B().set_active_side(0);
+    } else if (prefix("remR.")) {
+        const std::string name = id.substr(5);
+        navigate(1, name, "");
+        B().set_active_side(1);
+    } else if (prefix("jrun.") || prefix("jsim.")) {
+        const std::string jid = id.substr(5);
+        Job *job = store_.find_job(jid);
+        if (!job) {
+            toast("El trabajo ya no existe.", true);
+        } else if (id.rfind("jsim.", 0) == 0) {
+            run_job(jid, true, "manual");
+        } else if ((job->options.mode == "sync" || job->options.mode == "bisync") && !job->options.dry_run) {
+            preview_sync_then_confirm(jid);
+        } else {
+            run_job(jid, false, "manual");
+        }
+    } else if (prefix("fav.")) {
+        const int idx = std::atoi(id.c_str() + 4);
+        if (idx >= 0 && idx < static_cast<int>(favorites_.size()))
+            navigate(side, favorites_[static_cast<size_t>(idx)].remote, favorites_[static_cast<size_t>(idx)].path);
+    } else if (id == "act.tab_new") {
+        const std::string old_remote = cur(side).remote, old_path = cur(side).path;
+        auto ps = std::make_shared<PaneState>();
+        ps->remote = old_remote; ps->path = old_path;
+        if (tab_cols_.add_tab(side, ps->id) != static_cast<size_t>(-1)) {
+            tab_map_[ps->id] = ps;
+            switch_to_active_tab(side);
+        } else {
+            toast("Cada panel admite como máximo 8 pestañas.", true);
+        }
+    } else if (id == "act.tab_close") {
+        if (tab_cols_.count(side) <= 1) {
+            toast("Cada panel conserva al menos una pestaña abierta.");
+        } else {
+            const std::string tid = tab_cols_.active_id(side);
+            tab_cols_.remove_tab(side, tid);
+            tab_map_.erase(tid);
+            switch_to_active_tab(side);
+        }
+    } else if (id == "act.sizes") {
+        start_folder_sizes(side);
+    } else if (id == "act.fav") {
+        toggle_favorite(side);
+    } else if (id == "act.refresh") {
+        dir_cache_.invalidate_prefix(cur(side).spec());
+        load(side, true);
+    } else if (id == "act.copy") {
+        transfer_selected(side == 0, false);
+    } else if (id == "act.move") {
+        transfer_selected(side == 0, true);
+    } else if (id == "act.new_folder") {
+        new_folder();
+    } else if (id == "act.rename") {
+        rename_selected();
+    } else if (id == "act.delete") {
+        delete_selected();
+    } else if (id == "act.compare") {
+        start_compare();
+    } else if (id == "act.sync") {
+        open_job_form(nullptr, true);
+    } else if (id == "act.queue_pause") {
+        queue_paused_ = !queue_paused_;
+        B().set_queue_paused(queue_paused_);
+        pump_queue();
+    } else if (id == "tm.left") {
+        open_treemap(0);
+    } else if (id == "tm.right") {
+        open_treemap(1);
+    } else if (id == "act.updates") {
+        check_updates(true);
+    } else if (id == "cmd.ls_active") {
+        if (!cur(side).drives_view() && !rc_.executable().empty()) {
+            plat::set_clipboard(build_ps_rclone_command(rc_.executable(), store_.settings.rclone_config_path,
+                                                        "lsjson", cur(side).spec(), "", false));
+            toast("Comando de listado copiado al portapapeles.");
+        }
+    }
+}
+
+void Controller::open_treemap(int side)
+{
+    auto &p = cur(side);
+    if (p.drives_view() || p.spec().empty()) {
+        toast("Abre una carpeta o remoto para ver su mapa de ocupación.", true);
+        return;
+    }
+    stop_walk(tm_cancel_, tm_proc_);
+    tm_side_ = side;
+    tm_root_spec_ = p.spec();
+    tm_focus_rel_.clear();
+    tm_files_.clear();
+    tm_total_bytes_ = 0;
+    tm_dirs_visited_ = 0;
+    B().set_treemap_title(S("Mapa de ocupación — " + tm_root_spec_));
+    B().set_treemap_open(true);
+    B().set_treemap_crumbs(S(tm_root_spec_));
+    rebuild_treemap_view();
+    start_treemap_scan();
+}
+
+void Controller::start_treemap_scan()
+{
+    if (tm_cancel_)
+        tm_cancel_->store(true);
+    if (tm_proc_)
+        tm_proc_->kill();
+    auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
+    auto proc_handle = std::make_shared<ProcessHandle>();
+    tm_cancel_ = cancel_flag;
+    tm_proc_ = proc_handle;
+    const uint64_t gen = ++tm_gen_;
+    const std::string root_spec = tm_root_spec_;
+    B().set_treemap_busy(true);
+    B().set_treemap_status(S("Explorando carpetas por niveles…"));
+
+    auto walk_rc = std::make_shared<Rclone>();
+    walk_rc->set_executable(rc_.executable());
+    walk_rc->set_config_path(rc_.config_path());
+    walk_rc->set_config_pass(rc_.config_pass());
+
+    spawn([this, root_spec, gen, cancel_flag, proc_handle, walk_rc] {
+        WalkPermit permit(global_walk_limiter_state(), *cancel_flag, 60000);
+        if (!permit.acquired()) {
+            post([this, gen] {
+                if (tm_gen_.load() != gen || !B().get_treemap_open())
+                    return;
+                B().set_treemap_busy(false);
+                B().set_treemap_status(S("Demasiados escaneos simultáneos; inténtalo de nuevo en unos segundos."));
+            });
+            return;
+        }
+        ListDirFn list_fn = [walk_rc, proc_handle](const std::string &s, std::string &err) {
+            return walk_rc->list_cancellable(s, proc_handle.get(), 30000, &err);
+        };
+        auto last_ms = std::make_shared<std::atomic<int64_t>>(0);
+        WalkResult wr = bfs_walk_files(root_spec, list_fn, [](const std::string &) { return true; },
+                                       200000, cancel_flag.get(), [this, gen, last_ms](const WalkProgress &prog) {
+            const int64_t now = now_unix_ms();
+            if (now - last_ms->load() < 500 || tm_gen_.load() != gen)
+                return;
+            last_ms->store(now);
+            const std::string txt = "Explorando… " + std::to_string(prog.dirs_visited) + " carpetas · " +
+                                    std::to_string(prog.files_seen) + " archivos · " + format_size(prog.bytes_seen);
+            post([this, gen, txt] {
+                if (tm_gen_.load() != gen || !B().get_treemap_open() || !B().get_treemap_busy())
+                    return;
+                B().set_treemap_status(S(txt));
+            });
+        });
+        post([this, gen, wr = std::move(wr)]() mutable {
+            if (tm_gen_.load() != gen || !B().get_treemap_open())
+                return;
+            tm_files_ = std::move(wr.files);
+            tm_total_bytes_ = wr.total_bytes;
+            tm_dirs_visited_ = wr.dirs_visited;
+            tm_partial_ = wr.cancelled || wr.truncated;
+            B().set_treemap_busy(false);
+            std::string status = std::to_string(wr.files.size()) + " archivos (" + format_size(wr.total_bytes) +
+                                 ") en " + std::to_string(wr.dirs_visited) + " carpetas";
+            if (tm_partial_)
+                status += " · " + std::string(wr.cancelled ? "escaneo parcial (cancelado)" : "parcial por límite");
+            B().set_treemap_status(S(status));
+            rebuild_treemap_view();
+        });
+    });
+}
+
+void Controller::rebuild_treemap_view()
+{
+    B().set_treemap_crumbs(S(tm_root_spec_ + (tm_focus_rel_.empty() ? std::string() : " / " + tm_focus_rel_)));
+    auto items = tree_children_for_prefix(tm_files_, tm_focus_rel_);
+    auto cells = squarify_layout(items, 0, 0, 1000, 560, 1100);
+
+    std::vector<TreeCellRow> rows;
+    rows.reserve(cells.size());
+    for (const auto &c : cells)
+        rows.push_back({ S(c.label), S(format_size(c.size)), c.x, c.y, c.w, c.h, c.shade, c.is_dir, S(c.rel_path) });
+    tm_cells_model_->set_vector(std::move(rows));
+
+    std::sort(items.begin(), items.end(), [](const TreeItem &a, const TreeItem &b) { return a.size > b.size; });
+    std::vector<TreeItemRow> top;
+    for (size_t i = 0; i < items.size() && i < 12; ++i)
+        top.push_back({ S(items[i].label), S(format_size(items[i].size)), S(items[i].rel_path), items[i].is_dir });
+    tm_top_model_->set_vector(std::move(top));
+}
+
+void Controller::start_folder_sizes(int side)
+{
+    auto &p = cur(side);
+    if (p.drives_view() || p.spec().empty()) {
+        toast("Abre una carpeta concreta para calcular tamaños de carpetas.", true);
+        return;
+    }
+    if (p.sizes_busy) {
+        stop_walk(p.sizes_cancel, p.size_proc);
+        return;
+    }
+    auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
+    auto proc_handle = std::make_shared<ProcessHandle>();
+    p.sizes_cancel = cancel_flag;
+    p.size_proc = proc_handle;
+    const int sgen = ++p.size_gen;
+    const std::string tab_id = p.id;
+    const std::string spec = p.spec();
+    p.sizes_busy = true;
+    if (side == 0) B().set_left_sizes_busy(true); else B().set_right_sizes_busy(true);
+
+    auto walk_rc = std::make_shared<Rclone>();
+    walk_rc->set_executable(rc_.executable());
+    walk_rc->set_config_path(rc_.config_path());
+    walk_rc->set_config_pass(rc_.config_pass());
+
+    spawn([this, side, tab_id, sgen, spec, cancel_flag, proc_handle, walk_rc] {
+        WalkPermit permit(global_walk_limiter_state(), *cancel_flag, 60000);
+        if (!permit.acquired()) {
+            post([this, side, tab_id, sgen] {
+                auto tp = find_tab(side, tab_id);
+                if (!tp || tp->size_gen != sgen)
+                    return;
+                tp->sizes_busy = false;
+                if (tab_id == tab_cols_.active_id(side)) {
+                    if (side == 0) B().set_left_sizes_busy(false); else B().set_right_sizes_busy(false);
+                    toast("Hay demasiados escaneos en curso; inténtalo en unos segundos.", true);
+                }
+            });
+            return;
+        }
+        ListDirFn list_fn = [walk_rc, proc_handle](const std::string &s, std::string &err) {
+            return walk_rc->list_cancellable(s, proc_handle.get(), 30000, &err);
+        };
+        auto last_ms = std::make_shared<std::atomic<int64_t>>(0);
+        WalkResult wr = bfs_walk_files(spec, list_fn, [](const std::string &) { return true; },
+                                       200000, cancel_flag.get(), [this, side, tab_id, sgen, last_ms](const WalkProgress &prog) {
+            const int64_t now = now_unix_ms();
+            if (now - last_ms->load() < 600)
+                return;
+            last_ms->store(now);
+            const std::string txt = "Calculando tamaños… " + std::to_string(prog.dirs_visited) + " carpetas, " +
+                                    std::to_string(prog.files_seen) + " archivos (" + format_size(prog.bytes_seen) + ")";
+            post([this, side, tab_id, sgen, txt] {
+                auto tp = find_tab(side, tab_id);
+                if (!tp || tp->size_gen != sgen || !tp->sizes_busy || tab_id != tab_cols_.active_id(side))
+                    return;
+                if (side == 0) B().set_left_summary(S(txt)); else B().set_right_summary(S(txt));
+            });
+        });
+        post([this, side, tab_id, sgen, wr = std::move(wr)]() mutable {
+            auto tp = find_tab(side, tab_id);
+            if (!tp || tp->size_gen != sgen)
+                return;
+            tp->sizes_busy = false;
+            const bool complete = !wr.cancelled && !wr.truncated;
+            if (complete)
+                for (auto it = wr.top_dir_bytes.begin(); it != wr.top_dir_bytes.end(); ++it)
+                    tp->dir_sizes[it->first] = it->second;
+            rebuild_tab_model(side, *tp);
+            if (tab_id == tab_cols_.active_id(side)) {
+                if (side == 0) B().set_left_sizes_busy(false); else B().set_right_sizes_busy(false);
+                if (!complete)
+                    toast(wr.cancelled ? "Cálculo de tamaños cancelado: no se muestran tamaños parciales."
+                                       : "Límite de archivos alcanzado: tamaños parciales descartados.", true);
+            }
+        });
+    });
+}
+
+void Controller::load(int side, bool force)
+{
+    auto &p = cur(side);
+    const std::string tab_id = p.id;
+    const int gen = ++p.gen;
+    p.loaded_once = true;
+    p.error.clear();
+
+    if (p.searching && !p.last_search_query.empty()) {
+        start_recursive_search(side, p.last_search_query);
+        return;
+    }
+
+    auto sync_tab_flags = [this, side, tab_id](bool loading, const std::string &err) {
+        if (tab_id != tab_cols_.active_id(side))
+            return;
         if (side == 0) {
             B().set_left_loading(loading);
             B().set_left_error(S(err));
@@ -959,56 +1757,125 @@ void Controller::load(int side)
         }
     };
 
+    auto apply_entries_to_tab = [this, side](PaneState &tp, const std::vector<Entry> &list) {
+        tp.all_entries = list;
+        tp.entries = filter_visible_entries(tp.all_entries, tp.filter_text, tp.selected);
+        sort_entries(tp);
+        std::set<std::string> keep;
+        for (const auto &e : tp.entries)
+            if (tp.selected.count(e.name))
+                keep.insert(e.name);
+        tp.selected = std::move(keep);
+    };
+
     if (p.drives_view()) {
-        p.entries.clear();
+        std::vector<Entry> entries;
         for (auto &d : plat::local_drives()) {
             Entry e;
             e.name = d;
             e.is_dir = true;
-            p.entries.push_back(e);
+            entries.push_back(e);
         }
-        set_state(false, "");
-        rebuild_model(side);
+        p.dir_sizes.clear();
+        apply_entries_to_tab(p, entries);
+        p.loading = false;
+        sync_tab_flags(false, "");
+        rebuild_tab_model(side, p);
         return;
     }
     if (!rc_.available()) {
         p.entries.clear();
-        set_state(false, "rclone no está disponible.");
-        rebuild_model(side);
+        p.all_entries.clear();
+        p.loading = false;
+        sync_tab_flags(false, "rclone no está disponible.");
+        rebuild_tab_model(side, p);
         return;
     }
 
-    set_state(true, "");
-    std::string spec = p.spec();
-    spawn([this, side, gen, spec, set_state] {
+    int64_t ttl = default_dir_ttl_ms("");
+    if (!p.remote.empty()) {
+        for (const auto &r : remotes_)
+            if (r.name == p.remote) {
+                ttl = default_dir_ttl_ms(r.type);
+                break;
+            }
+    }
+    const std::string spec = p.spec();
+    bool silent_refresh = false;
+    if (!force) {
+        auto lk = dir_cache_.lookup(spec, now_unix_ms(), ttl);
+        if (lk.state == DirCache::CacheState::fresh) {
+            p.dir_sizes.clear();
+            apply_entries_to_tab(p, lk.entries);
+            p.loading = false;
+            p.error.clear();
+            rebuild_tab_model(side, p);
+            sync_tab_flags(false, "");
+            return;
+        }
+        if (lk.state == DirCache::CacheState::stale) {
+            apply_entries_to_tab(p, lk.entries);
+            p.loading = false;
+            p.error.clear();
+            rebuild_tab_model(side, p);
+            sync_tab_flags(false, "");
+            silent_refresh = true;
+        }
+    }
+
+    if (!silent_refresh) {
+        p.loading = true;
+        sync_tab_flags(true, "");
+    }
+
+    spawn([this, side, tab_id, gen, spec, silent_refresh] {
         std::string err;
         auto r = rc_.list(spec, &err);
-        post([this, side, gen, set_state, r, err]() mutable {
-            auto &p = pane_[side];
-            if (gen != p.gen)
+        post([this, side, tab_id, gen, spec, silent_refresh, r, err]() mutable {
+            auto tp = find_tab(side, tab_id);
+            if (!tp || tp->gen != gen)
                 return;
-            if (!r) {
-                p.entries.clear();
-                p.selected.clear();
-                set_state(false, err);
-            } else {
-                p.entries = std::move(*r);
-                sort_entries(p);
+            if (r) {
+                dir_cache_.put(spec, *r, now_unix_ms());
+                tp->dir_sizes.clear();
+                tp->all_entries = *r;
+                tp->entries = filter_visible_entries(tp->all_entries, tp->filter_text, tp->selected);
+                sort_entries(*tp);
                 std::set<std::string> keep;
-                for (auto &e : p.entries)
-                    if (p.selected.count(e.name))
+                for (const auto &e : tp->entries)
+                    if (tp->selected.count(e.name))
                         keep.insert(e.name);
-                p.selected = std::move(keep);
-                set_state(false, "");
+                tp->selected = std::move(keep);
+                tp->loading = false;
+                tp->error.clear();
+            } else if (silent_refresh && !tp->all_entries.empty()) {
+                // Keep previously displayed entries if a background revalidation fails.
+                tp->loading = false;
+            } else {
+                tp->entries.clear();
+                tp->all_entries.clear();
+                tp->selected.clear();
+                tp->loading = false;
+                tp->error = err;
             }
-            rebuild_model(side);
+            rebuild_tab_model(side, *tp);
+            if (tab_id == tab_cols_.active_id(side)) {
+                if (side == 0) {
+                    B().set_left_loading(tp->loading);
+                    B().set_left_error(S(tp->error));
+                } else {
+                    B().set_right_loading(tp->loading);
+                    B().set_right_error(S(tp->error));
+                }
+                update_summary(side);
+            }
         });
     });
 }
 
 void Controller::pane_click(int side, int row, bool ctrl, bool shift)
 {
-    auto &p = pane_[side];
+    auto &p = cur(side);
     if (row < 0 || row >= static_cast<int>(p.entries.size()))
         return;
     const std::string &name = p.entries[row].name;
@@ -1032,7 +1899,7 @@ void Controller::pane_click(int side, int row, bool ctrl, bool shift)
 
 void Controller::pane_open(int side, int row)
 {
-    auto &p = pane_[side];
+    auto &p = cur(side);
     if (row < 0 || row >= static_cast<int>(p.entries.size()))
         return;
     const Entry &e = p.entries[row];
@@ -1060,7 +1927,7 @@ void Controller::pane_remote(int side, int index)
 
 void Controller::pane_sort(int side, const std::string &key)
 {
-    auto &p = pane_[side];
+    auto &p = cur(side);
     if (p.sort_key == key)
         p.sort_asc = !p.sort_asc;
     else {
@@ -1081,8 +1948,8 @@ void Controller::pane_sort(int side, const std::string &key)
 std::vector<Entry> Controller::selected_entries(int side) const
 {
     std::vector<Entry> out;
-    for (auto &e : pane_[side].entries)
-        if (pane_[side].selected.count(e.name))
+    for (auto &e : cur(side).entries)
+        if (cur(side).selected.count(e.name))
             out.push_back(e);
     return out;
 }
@@ -1111,8 +1978,8 @@ TransferOptions Controller::with_defaults(TransferOptions o) const
 void Controller::transfer_selected(bool to_right, bool move)
 {
     int from = to_right ? 0 : 1, to = to_right ? 1 : 0;
-    auto &P = pane_[from];
-    auto &D = pane_[to];
+    auto &P = cur(from);
+    auto &D = cur(to);
     auto sel = selected_entries(from);
     if (sel.empty()) {
         toast(std::string("Selecciona archivos o carpetas en el panel ") + (from == 0 ? "izquierdo." : "derecho."), true);
@@ -1186,18 +2053,20 @@ void Controller::transfer_selected(bool to_right, bool move)
     t->mode = move ? "move" : "copy";
     t->title = std::string(move ? "Mover " : "Copiar ") + (sel.size() == 1 ? sel[0].name : std::to_string(sel.size()) + " elementos");
     t->route = P.spec() + "  →  " + D.spec();
-    start_task(t, std::move(steps), [this, from, to, move](bool ok, bool, const std::string &) {
+    const std::string from_tab_id = P.id, to_tab_id = D.id;
+    start_task(t, std::move(steps), [this, from, from_tab_id, to, to_tab_id, move](bool ok, bool, const std::string &) {
         (void)ok;
-        refresh_pane(to);
+        dir_cache_.clear();
+        refresh_specific_tab(to, to_tab_id);
         if (move)
-            refresh_pane(from);
+            refresh_specific_tab(from, from_tab_id);
     });
 }
 
 void Controller::delete_selected()
 {
     int side = B().get_active_side();
-    auto &P = pane_[side];
+    auto &P = cur(side);
     auto sel = selected_entries(side);
     if (sel.empty()) {
         toast("Selecciona qué quieres eliminar.", true);
@@ -1207,12 +2076,17 @@ void Controller::delete_selected()
         toast("No se pueden eliminar unidades.", true);
         return;
     }
-    auto run = [this, side, sel]() {
-        auto &P = pane_[side];
-        std::string base = P.spec();
-        pane_[side].loading = true;
-        if (side == 0) B().set_left_loading(true); else B().set_right_loading(true);
-        spawn([this, side, sel, base] {
+    const std::string del_tab_id = P.id;
+    const std::string del_base = P.spec();
+    auto run = [this, side, sel, del_tab_id, del_base]() {
+        if (auto tp = find_tab(side, del_tab_id)) {
+            tp->loading = true;
+            if (del_tab_id == tab_cols_.active_id(side)) {
+                if (side == 0) B().set_left_loading(true); else B().set_right_loading(true);
+            }
+        }
+        const std::string base = del_base;
+        spawn([this, side, sel, base, del_tab_id] {
             std::string errors;
             int ok = 0;
             int64_t files = 0, bytes = 0;
@@ -1231,7 +2105,7 @@ void Controller::delete_selected()
                     errors += e.name + ": " + r.message;
                 }
             }
-            post([this, side, ok, errors, base, files, bytes] {
+            post([this, side, tab_id = del_tab_id, ok, errors, base, files, bytes] {
                 record_op("delete", "Eliminar " + std::to_string(ok) + " elementos", base, "", errors.empty(),
                           errors, files, bytes);
                 add_log(errors.empty() ? "info" : "error",
@@ -1240,7 +2114,11 @@ void Controller::delete_selected()
                     toast("Se eliminaron " + std::to_string(ok) + " elementos.");
                 else
                     toast(errors.substr(0, 700), true);
-                refresh_pane(side);
+                if (auto tp = find_tab(side, tab_id)) {
+                    tp->selected.clear();
+                    tp->loading = false;
+                }
+                refresh_specific_tab(side, tab_id, base);
             });
         });
     };
@@ -1256,19 +2134,27 @@ void Controller::delete_selected()
 void Controller::new_folder()
 {
     int side = B().get_active_side();
-    if (pane_[side].drives_view()) {
+    if (cur(side).drives_view()) {
         toast("Abre una unidad o remoto para crear carpetas.", true);
         return;
     }
-    ask("Carpeta nueva", "Se creará en " + pane_[side].spec(), "Nombre de la carpeta", "", "Crear",
-        [this, side](const std::string &name) {
-            std::string spec = entry_join(pane_[side], name);
-            spawn([this, side, spec] {
+    const std::string tab_id = cur(side).id;
+    const std::string base_spec = cur(side).spec();
+    ask("Carpeta nueva", "Se creará en " + base_spec, "Nombre de la carpeta", "", "Crear",
+        [this, side, tab_id, base_spec](const std::string &raw_name) {
+            const std::string name = trim(raw_name);
+            if (name.empty() || name.find('/') != std::string::npos || name.find('\\') != std::string::npos ||
+                name.find("..") != std::string::npos || !valid_path_spec(name)) {
+                toast("Nombre de carpeta no válido (usa un nombre simple sin barras ni «..»).", true);
+                return;
+            }
+            std::string spec = join_path(base_spec, name);
+            spawn([this, side, tab_id, spec, base_spec] {
                 OpResult r = rc_.mkdir(spec);
-                post([this, side, r] {
+                post([this, side, tab_id, spec, base_spec, r] {
                     if (!r.ok)
                         toast(r.message, true);
-                    refresh_pane(side);
+                    refresh_specific_tab(side, tab_id, base_spec);
                 });
             });
         });
@@ -1282,23 +2168,39 @@ void Controller::rename_selected()
         toast("Selecciona un único elemento para renombrar.", true);
         return;
     }
-    if (pane_[side].drives_view())
+    if (cur(side).drives_view())
         return;
     std::string old = sel[0].name;
     bool is_dir = sel[0].is_dir;
-    ask("Renombrar", "Nuevo nombre para «" + old + "»", "Nombre", old, "Renombrar",
-        [this, side, old, is_dir](const std::string &name) {
-            if (name == old)
+    std::string base_name = old;
+    std::replace(base_name.begin(), base_name.end(), '\\', '/');
+    const size_t slash_pos = base_name.find_last_of('/');
+    if (slash_pos != std::string::npos)
+        base_name = base_name.substr(slash_pos + 1);
+    const std::string tab_id = cur(side).id;
+    const std::string pane_root = cur(side).spec();
+    ask("Renombrar", "Nuevo nombre para «" + base_name + "»", "Nombre (se mantiene en la misma carpeta)", base_name, "Renombrar",
+        [this, side, tab_id, pane_root, old, base_name, is_dir](const std::string &raw_name) {
+            const std::string name = trim(raw_name);
+            if (name == base_name)
                 return;
-            std::string from = entry_join(pane_[side], old);
-            std::string to = entry_join(pane_[side], name);
-            spawn([this, side, from, to, is_dir] {
+            if (name.empty() || name.find("..") != std::string::npos || name.find_first_of("\r\n") != std::string::npos) {
+                toast("Nombre no válido.", true);
+                return;
+            }
+            std::string from = join_path(pane_root, old);
+            std::string to = resolve_rename_destination(pane_root, old, name);
+            const std::string parent_spec = parent_path(from);
+            spawn([this, side, tab_id, from, to, parent_spec, is_dir] {
                 OpResult r = rc_.rename(from, to, is_dir);
-                post([this, side, r] {
+                post([this, side, tab_id, parent_spec, r] {
                     if (!r.ok)
                         toast(r.message, true);
-                    pane_[side].selected.clear();
-                    refresh_pane(side);
+                    if (auto tp = find_tab(side, tab_id)) {
+                        tp->selected.clear();
+                        rebuild_tab_model(side, *tp);
+                    }
+                    refresh_specific_tab(side, tab_id, parent_spec);
                 });
             });
         });
@@ -1312,8 +2214,8 @@ void Controller::copy_link()
         toast("Selecciona un único elemento.", true);
         return;
     }
-    std::string spec = entry_join(pane_[side], sel[0].name);
-    if (pane_[side].remote.empty()) {
+    std::string spec = entry_join(cur(side), sel[0].name);
+    if (cur(side).remote.empty()) {
         plat::set_clipboard(spec);
         toast("Ruta copiada al portapapeles.");
         return;
@@ -2082,6 +2984,8 @@ void Controller::refresh_background_status()
 }
 void Controller::finish_task(const std::shared_ptr<Task> &t, bool ok, bool cancelled, const std::string &err)
 {
+    if (!t->dry)
+        dir_cache_.clear();
     tasks_.erase(std::remove(tasks_.begin(), tasks_.end(), t), tasks_.end());
     save_queue();
     refresh_active();
@@ -2157,12 +3061,12 @@ void Controller::finish_task(const std::shared_ptr<Task> &t, bool ok, bool cance
 
 void Controller::start_compare()
 {
-    if (pane_[0].drives_view() || pane_[1].drives_view()) {
+    if (cur(0).drives_view() || cur(1).drives_view()) {
         toast("Abre una carpeta en cada panel para compararlas.", true);
         return;
     }
-    cmp_left_ = pane_[0].spec();
-    cmp_right_ = pane_[1].spec();
+    cmp_left_ = cur(0).spec();
+    cmp_right_ = cur(1).spec();
     B().set_compare_left(S(cmp_left_));
     B().set_compare_right(S(cmp_right_));
     B().set_compare_open(true);
@@ -2804,10 +3708,10 @@ void Controller::open_job_form(const Job *job, bool from_panes)
     } else {
         editing_job_id_.clear();
         if (from_panes) {
-            if (!pane_[0].drives_view())
-                source = pane_[0].spec();
-            if (!pane_[1].drives_view())
-                dests = pane_[1].spec();
+            if (!cur(0).drives_view())
+                source = cur(0).spec();
+            if (!cur(1).drives_view())
+                dests = cur(1).spec();
             mode_index = 1;
             name = "Sincronizar " + source;
         }
@@ -3569,6 +4473,7 @@ void Controller::apply_settings()
             s.rclone_config_path = new_cfg_path;
             s.rclone_config_pass_enc.clear();
             session_config_pass_.clear();
+            dir_cache_.clear();
             cfg_changed = true;
         }
     }
@@ -3639,34 +4544,284 @@ void Controller::bind_callbacks()
     // explorer
     b.on_pane_remote([this](int side, int i) { pane_remote(side, i); });
     b.on_pane_path([this](int side, slint::SharedString text) {
-        auto &p = pane_[side];
+        auto &p = cur(side);
         navigate(side, p.remote, normalize_path(p.remote.empty(), T(text)));
     });
     b.on_pane_up([this](int side) {
-        auto &p = pane_[side];
+        auto &p = cur(side);
         if (p.drives_view())
             return;
         navigate(side, p.remote, up_path(p.remote.empty(), p.path));
     });
     b.on_pane_back([this](int side) {
-        auto &p = pane_[side];
-        if (p.back.empty())
+        auto &p = cur(side);
+        Location out;
+        if (!p.hist.go_back({ p.remote, p.path }, out))
             return;
-        auto prev = p.back.back();
-        p.back.pop_back();
-        navigate(side, prev.first, prev.second, false);
+        apply_location(side, out.remote, out.path);
     });
-    b.on_pane_refresh([this](int side) { refresh_pane(side); });
+    b.on_pane_forward([this](int side) {
+        auto &p = cur(side);
+        Location out;
+        if (!p.hist.go_forward({ p.remote, p.path }, out))
+            return;
+        apply_location(side, out.remote, out.path);
+    });
+    b.on_pane_refresh([this](int side) {
+        auto &p = cur(side);
+        if (p.searching && !p.search_query.empty())
+            start_recursive_search(side, p.last_search_query.empty() ? p.search_query : p.last_search_query);
+        else
+            load(side, true);
+    });
+    b.on_pane_hard_refresh([this](int side) { load(side, true); });
+    b.on_tab_select([this](int side, int index) {
+        if (index < 0 || !tab_cols_.select_index(side, static_cast<size_t>(index)))
+            return;
+        switch_to_active_tab(side);
+    });
+    b.on_tab_new([this](int side) {
+        const std::string old_remote = cur(side).remote;
+        const std::string old_path = cur(side).path;
+        auto ps = std::make_shared<PaneState>();
+        ps->remote = old_remote;
+        ps->path = old_path;
+        if (tab_cols_.add_tab(side, ps->id) == static_cast<size_t>(-1)) {
+            toast("Cada panel admite como máximo 8 pestañas.", true);
+            return;
+        }
+        tab_map_[ps->id] = ps;
+        switch_to_active_tab(side);
+    });
+    b.on_tab_close([this](int side, int index) {
+        if (index < 0 || index >= static_cast<int>(tab_cols_.count(side)))
+            return;
+        if (tab_cols_.count(side) <= 1) {
+            toast("Cada panel conserva al menos una pestaña abierta.");
+            return;
+        }
+        const std::string id = tab_cols_.id_at(side, index);
+        if (auto ps = find_tab(side, id)) {
+            ++ps->gen;
+            stop_walk(ps->sizes_cancel, ps->size_proc);
+            stop_walk(ps->search_cancel, ps->search_proc);
+        }
+        tab_cols_.remove_tab(side, id);
+        tab_map_.erase(id);
+        switch_to_active_tab(side);
+    });
+    b.on_pane_favorite_toggle([this](int side) { toggle_favorite(side); });
+    b.on_fav_open([this](int index) {
+        if (index < 0 || index >= static_cast<int>(favorites_.size()))
+            return;
+        const auto f = favorites_[static_cast<size_t>(index)];
+        const int side = B().get_active_side();
+        navigate(side, f.remote, f.path);
+    });
+    b.on_fav_remove([this](int index) {
+        if (index < 0 || index >= static_cast<int>(favorites_.size()))
+            return;
+        favorites_.erase(favorites_.begin() + index);
+        refresh_favorites_ui();
+        save_explorer_tabs();
+    });
     b.on_pane_click([this](int side, int row, bool ctrl, bool shift) { pane_click(side, row, ctrl, shift); });
     b.on_pane_open([this](int side, int row) { pane_open(side, row); });
     b.on_pane_select_all([this](int side) {
-        for (auto &e : pane_[side].entries)
-            pane_[side].selected.insert(e.name);
+        for (auto &e : cur(side).entries)
+            cur(side).selected.insert(e.name);
         apply_selection(side);
     });
+    b.on_treemap_open_pane([this](int side) { open_treemap(side); });
+    b.on_treemap_close([this] {
+        stop_walk(tm_cancel_, tm_proc_);
+        B().set_treemap_open(false);
+        B().set_treemap_busy(false);
+    });
+    b.on_treemap_cancel([this] {
+        stop_walk(tm_cancel_, tm_proc_);
+    });
+    b.on_treemap_drill([this](slint::SharedString rel_s) {
+        tm_focus_rel_ = T(rel_s);
+        rebuild_treemap_view();
+    });
+    b.on_treemap_up([this] {
+        tm_focus_rel_ = parent_rel_path(tm_focus_rel_);
+        rebuild_treemap_view();
+    });
+    b.on_treemap_open_in_pane([this] {
+        const std::string spec = tm_focus_rel_.empty() ? tm_root_spec_ : join_path(tm_root_spec_, tm_focus_rel_);
+        stop_walk(tm_cancel_, tm_proc_);
+        B().set_treemap_open(false);
+        B().set_treemap_busy(false);
+        const size_t colon = spec.find(':');
+        const bool is_remote = colon != std::string::npos && colon > 1;
+        navigate(tm_side_, is_remote ? spec.substr(0, colon) : "", is_remote ? spec.substr(colon + 1) : spec);
+    });
+    b.on_palette_show([this] { show_palette(); });
+    b.on_palette_close([this] { B().set_palette_open(false); palette_query_.clear(); B().set_palette_query(S("")); });
+    b.on_palette_query_changed([this](slint::SharedString q) { palette_query_ = T(q); refresh_palette_model(); });
+    b.on_palette_run_id([this](slint::SharedString id) { run_palette_command(T(id)); });
+    b.on_pane_context_select([this](int side, int row) {
+        auto &p = cur(side);
+        if (row < 0 || row >= static_cast<int>(p.entries.size()))
+            return;
+        B().set_active_side(side);
+        const std::string name = p.entries[static_cast<size_t>(row)].name;
+        if (!p.selected.count(name)) {
+            p.selected.clear();
+            p.selected.insert(name);
+            p.anchor = row;
+            apply_selection(side);
+        }
+    });
+    b.on_context_action([this](int side, slint::SharedString action_s) {
+        const std::string action = T(action_s);
+        B().set_active_side(side);
+        auto &p = cur(side);
+        auto first_sel_row = [&]() {
+            for (size_t i = 0; i < p.entries.size(); ++i)
+                if (p.selected.count(p.entries[i].name))
+                    return static_cast<int>(i);
+            return -1;
+        };
+        if (action == "open") {
+            const int r = first_sel_row();
+            if (r >= 0)
+                pane_open(side, r);
+        } else if (action == "copy_other") {
+            transfer_selected(side == 0, false);
+        } else if (action == "move_other") {
+            transfer_selected(side == 0, true);
+        } else if (action == "rename") {
+            rename_selected();
+        } else if (action == "delete") {
+            delete_selected();
+        } else if (action == "link") {
+            copy_link();
+        } else if (action == "sizes") {
+            start_folder_sizes(side);
+        } else if (action == "treemap") {
+            open_treemap(side);
+        } else if (action == "props") {
+            auto sel = selected_entries(side);
+            if (sel.empty())
+                return;
+            const Entry &e = sel.front();
+            props_spec_ = entry_join(p, e.name);
+            ++props_gen_;
+            B().set_props_name(S(e.name));
+            B().set_props_path(S(props_spec_));
+            B().set_props_type(S(entry_type_label(e.name, e.is_dir)));
+            std::string size_txt = e.is_dir
+                ? (p.dir_sizes.count(e.name) ? format_size(p.dir_sizes.at(e.name)) : std::string("Sin calcular"))
+                : format_size(e.size);
+            B().set_props_size(S(size_txt));
+            B().set_props_date(S(e.modtime.empty() ? "—" : format_date(e.modtime)));
+            B().set_props_hash(S(""));
+            B().set_props_hash_busy(false);
+            B().set_props_open(true);
+        } else if (action == "cmd_copy" || action == "cmd_dry" || action == "cmd_ls") {
+            const std::string exe = rc_.executable();
+            if (exe.empty()) {
+                toast("rclone no está disponible.", true);
+                return;
+            }
+            if (action == "cmd_ls") {
+                if (p.drives_view()) {
+                    toast("Abre una carpeta concreta para generar su comando de listado.", true);
+                    return;
+                }
+                const std::string cmd = build_ps_rclone_command(exe, store_.settings.rclone_config_path,
+                                                               "lsjson", p.spec(), "", false);
+                plat::set_clipboard(cmd);
+                toast("Comando de listado copiado (pégalo en PowerShell).");
+            } else {
+                const int other = side == 0 ? 1 : 0;
+                const auto &D = cur(other);
+                if (D.drives_view() || D.spec().empty() || D.spec() == p.spec()) {
+                    toast("Abre una carpeta de destino distinta en el otro panel para generar el comando (o usa «Copiar comando listar carpeta»).", true);
+                    return;
+                }
+                const auto sel = selected_entries(side);
+                const CommandTarget target = build_command_copy_target(sel, p.spec(), D.spec());
+                if (!target.ok || D.drives_view()) {
+                    toast("Abre una carpeta de destino válida en el otro panel para generar ese comando.", true);
+                    return;
+                }
+                const std::string cmd = build_ps_rclone_command(exe, store_.settings.rclone_config_path,
+                                                               target.verb, target.src, target.dst,
+                                                               action == "cmd_dry");
+                plat::set_clipboard(cmd);
+                if (sel.size() == 1)
+                    toast("Comando rclone copiado (misma ruta de destino que «Copiar»; pégalo en PowerShell).");
+                else if (sel.empty())
+                    toast("Sin selección: comando para copiar toda la carpeta actual copiado.");
+                else
+                    toast("Varios elementos: comando de copia de la carpeta actual copiado.");
+            }
+        }
+    });
+    b.on_props_close([this] {
+        B().set_props_open(false);
+        ++props_gen_;
+    });
+    b.on_props_request_hash([this](slint::SharedString algo_s) {
+        const std::string spec = props_spec_;
+        const std::string algo = T(algo_s);
+        const int gen = ++props_gen_;
+        B().set_props_hash_busy(true);
+        spawn([this, spec, algo, gen] {
+            std::string err;
+            const std::string h = rc_.file_hash(spec, algo, err);
+            post([this, h, err, gen] {
+                if (gen != props_gen_ || !B().get_props_open())
+                    return;
+                B().set_props_hash_busy(false);
+                B().set_props_hash(S(h.empty() ? "No se pudo obtener el hash: " + err : h));
+            });
+        });
+    });
+    b.on_props_copy_hash([this] {
+        const std::string h = T(B().get_props_hash());
+        if (!h.empty() && h.rfind("No se pudo", 0) != 0) {
+            plat::set_clipboard(h);
+            toast("Hash copiado al portapapeles.");
+        }
+    });
     b.on_pane_sort([this](int side, slint::SharedString key) { pane_sort(side, T(key)); });
+    b.on_pane_filter_changed([this](int side, slint::SharedString text) {
+        auto &p = cur(side);
+        p.filter_text = T(text);
+        if (side == 0) B().set_left_filter_text(text); else B().set_right_filter_text(text);
+        apply_pane_filter(side);
+    });
+    b.on_pane_calc_sizes([this](int side) { start_folder_sizes(side); });
+    b.on_pane_recursive_search([this](int side, slint::SharedString query) {
+        start_recursive_search(side, T(query));
+    });
+    b.on_pane_exit_search([this](int side) {
+        auto &p = cur(side);
+        stop_walk(p.search_cancel, p.search_proc);
+        ++p.search_gen;
+        p.searching = false;
+        p.search_busy = false;
+        p.search_query.clear();
+        p.search_banner.clear();
+        p.last_search_query.clear();
+        sync_tab_active_ui(side);
+        load(side, false);
+    });
+    b.on_pane_cancel_search([this](int side) {
+        auto &p = cur(side);
+        stop_walk(p.search_cancel, p.search_proc);
+    });
+    b.on_pane_cancel_sizes([this](int side) {
+        auto &p = cur(side);
+        stop_walk(p.sizes_cancel, p.size_proc);
+    });
     b.on_pane_browse([this](int side) {
-        auto &p = pane_[side];
+        auto &p = cur(side);
         if (!p.remote.empty()) {
             toast("Esta opción solo está disponible para el disco local.");
             return;
@@ -3813,15 +4968,15 @@ void Controller::bind_callbacks()
     b.on_job_export([this] { export_jobs(); });
     b.on_job_import([this] { import_jobs(); });
     b.on_job_use_pane([this](int side, bool is_source) {
-        if (pane_[side].drives_view()) {
+        if (cur(side).drives_view()) {
             toast("Abre una carpeta en ese panel primero.", true);
             return;
         }
         JobForm f = B().get_job_form();
         if (is_source)
-            f.source = S(pane_[side].spec());
+            f.source = S(cur(side).spec());
         else
-            f.dests = S(pane_[side].spec());
+            f.dests = S(cur(side).spec());
         B().set_job_form(f);
     });
 
@@ -4056,12 +5211,19 @@ void Controller::bind_callbacks()
 void Controller::start()
 {
     store_.load();
+    init_tabs_from_store();
     const Backend &b = B();
     b.set_app_version(S(APP_VERSION));
 
     b.set_remote_names(remote_names_model_);
-    b.set_left_files(pane_[0].model);
-    b.set_right_files(pane_[1].model);
+    b.set_left_tabs(left_tabs_model_);
+    b.set_right_tabs(right_tabs_model_);
+    b.set_favorites(fav_model_);
+    b.set_palette_items(palette_model_);
+    b.set_treemap_cells(tm_cells_model_);
+    b.set_treemap_top_items(tm_top_model_);
+    b.set_left_files(cur(0).model);
+    b.set_right_files(cur(1).model);
     b.set_remotes(remote_rows_);
     b.set_remote_types(provider_labels_);
     b.set_remote_fields(field_rows_);
@@ -4091,15 +5253,15 @@ void Controller::start()
     remote_names_.push_back("Disco local");
     remote_names_model_->push_back(S("Disco local"));
 
-    pane_[0].remote.clear();
-    pane_[0].path = plat::user_profile();
-    std::replace(pane_[0].path.begin(), pane_[0].path.end(), '\\', '/');
-    pane_[1].remote.clear();
-    pane_[1].path.clear();
-    sync_pane_header(0);
-    sync_pane_header(1);
-    load(0);
-    load(1);
+    sync_tab_active_ui(0);
+    sync_tab_active_ui(1);
+    refresh_tab_bar(0);
+    refresh_tab_bar(1);
+    refresh_favorites_ui();
+    cur(0).loaded_once = true;
+    cur(1).loaded_once = true;
+    load(0, false);
+    load(1, false);
     load_remotes_async();
     if (rc_.available())
         restore_queue();
@@ -4132,6 +5294,12 @@ void Controller::start()
 
 void Controller::shutdown()
 {
+    save_explorer_tabs();
+    for (auto &[id, ps] : tab_map_) {
+        stop_walk(ps->search_cancel, ps->search_proc);
+        stop_walk(ps->sizes_cancel, ps->size_proc);
+    }
+    stop_walk(tm_cancel_, tm_proc_);
     for (auto &t : tasks_)
         t->handle.kill();
     daemon_.stop();

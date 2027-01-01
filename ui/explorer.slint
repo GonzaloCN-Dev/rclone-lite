@@ -2,7 +2,7 @@ import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { FileRow } from "types.slint";
 import { Backend } from "backend.slint";
-import { Icon, IconBtn, TextField, Dropdown, Spinner, EmptyState, Sep } from "widgets.slint";
+import { Icon, IconBtn, Btn, TextField, Dropdown, Spinner, EmptyState, Sep } from "widgets.slint";
 
 component HeaderCell inherits Rectangle {
     in property <string> text;
@@ -37,6 +37,30 @@ component HeaderCell inherits Rectangle {
     }
 }
 
+component MenuItemRow inherits Rectangle {
+    in property <string> label;
+    in property <string> action;
+    in property <bool> enabled: true;
+    callback chosen(string);
+    height: 30px;
+    opacity: root.enabled ? 1.0 : 0.45;
+    background: ta.has-hover && root.enabled ? Theme.hover : transparent;
+    Text {
+        text: root.label;
+        font-size: 12px;
+        color: Theme.text;
+        x: 12px;
+        width: parent.width - 24px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.chosen(root.action); }
+    }
+}
+
 export component Pane inherits Rectangle {
     in property <int> side;
     in property <bool> active;
@@ -49,6 +73,19 @@ export component Pane inherits Rectangle {
     in property <string> summary;
     in property <string> sort-key;
     in property <bool> sort-asc;
+    in property <[string]> tabs;
+    in property <int> active-tab: 0;
+    in property <string> filter-text;
+    in property <bool> sizes-busy: false;
+    in property <bool> searching: false;
+    in property <string> search-banner;
+    property <bool> menu-open: false;
+    property <string> menu-title: "";
+    property <string> menu-sub: "";
+    callback menu-action(string);
+    in property <int> close-menus-token: 0;
+    changed active-tab => { root.menu-open = false; }
+    changed close-menus-token => { root.menu-open = false; }
 
     background: Theme.surface;
     border-radius: 10px;
@@ -67,6 +104,57 @@ export component Pane inherits Rectangle {
     }
 
     VerticalLayout {
+        // Tabs bar
+        Rectangle {
+            height: 32px;
+            background: Theme.surface2;
+            HorizontalLayout {
+                padding-left: 4px;
+                padding-right: 4px;
+                padding-top: 3px;
+                padding-bottom: 3px;
+                spacing: 3px;
+                for t[i] in root.tabs: Rectangle {
+                    min-width: 38px;
+                    max-width: 165px;
+                    horizontal-stretch: 1;
+                    border-radius: 5px;
+                    background: i == root.active-tab ? Theme.surface : (tab-ta.has-hover ? Theme.hover : transparent);
+                    Text {
+                        text: t;
+                        font-size: 11px;
+                        font-weight: i == root.active-tab ? 600 : 400;
+                        color: i == root.active-tab ? Theme.text : Theme.text-dim;
+                        x: 8px;
+                        width: parent.width - (root.tabs.length > 1 ? 30px : 14px);
+                        height: parent.height;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    tab-ta := TouchArea {
+                        mouse-cursor: MouseCursor.pointer;
+                        clicked => { Backend.tab-select(root.side, i); }
+                    }
+                    if root.tabs.length > 1: IconBtn {
+                        x: parent.width - 23px;
+                        y: (parent.height - self.height) / 2;
+                        box: 20px;
+                        glyph: "\u{E711}";
+                        tint: Theme.text-faint;
+                        clicked => { Backend.tab-close(root.side, i); }
+                    }
+                }
+                Rectangle { horizontal-stretch: 2; }
+                IconBtn {
+                    box: 24px;
+                    glyph: "\u{E710}";
+                    enabled: root.tabs.length < 8;
+                    clicked => { Backend.tab-new(root.side); }
+                }
+            }
+        }
+        Sep { }
+
         // Source selector + path
         Rectangle {
             height: 48px;
@@ -83,8 +171,11 @@ export component Pane inherits Rectangle {
                 }
                 IconBtn {
                     glyph: "\u{E72B}";
-                    enabled: !root.loading;
                     clicked => { Backend.pane-back(root.side); }
+                }
+                IconBtn {
+                    glyph: "\u{E72A}";
+                    clicked => { Backend.pane-forward(root.side); }
                 }
                 IconBtn {
                     glyph: "\u{E74A}";
@@ -100,6 +191,10 @@ export component Pane inherits Rectangle {
                 IconBtn {
                     glyph: "\u{E8DA}";
                     clicked => { Backend.pane-browse(root.side); }
+                }
+                IconBtn {
+                    glyph: "\u{E734}";
+                    clicked => { Backend.pane-favorite-toggle(root.side); }
                 }
                 IconBtn {
                     glyph: "\u{E72C}";
@@ -122,7 +217,15 @@ export component Pane inherits Rectangle {
                     clicked => { Backend.pane-sort(root.side, "name"); }
                 }
                 HeaderCell {
-                    width: 150px;
+                    width: 72px;
+                    text: "Tipo";
+                    key: "type";
+                    sort-key: root.sort-key;
+                    sort-asc: root.sort-asc;
+                    clicked => { Backend.pane-sort(root.side, "type"); }
+                }
+                HeaderCell {
+                    width: 130px;
                     text: "Modificado";
                     key: "date";
                     sort-key: root.sort-key;
@@ -141,6 +244,70 @@ export component Pane inherits Rectangle {
             }
         }
         Sep { }
+
+        // Filter & sizes toolbar
+        Rectangle {
+            height: 38px;
+            background: Theme.surface;
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 6px;
+                TextField {
+                    value: root.filter-text;
+                    placeholder: "Filtrar esta carpeta… (Enter: buscar en subcarpetas)";
+                    edited(t) => { Backend.pane-filter-changed(root.side, t); }
+                    accepted(t) => { Backend.pane-recursive-search(root.side, t); }
+                    changed has-focus => { Backend.filter-input-focused = self.has-focus; }
+                }
+                Btn {
+                    compact: true;
+                    height: 28px;
+                    text: "Mapa";
+                    enabled: root.remote-index >= 0 && !(root.remote-index == 0 && root.path == "");
+                    clicked => { Backend.treemap-open-pane(root.side); }
+                }
+                Btn {
+                    compact: true;
+                    height: 28px;
+                    text: root.sizes-busy ? "Cancelar tamaños" : "Tamaños";
+                    enabled: root.remote-index >= 0 && !(root.remote-index == 0 && root.path == "");
+                    clicked => {
+                        if (root.sizes-busy) {
+                            Backend.pane-cancel-sizes(root.side);
+                        } else {
+                            Backend.pane-calc-sizes(root.side);
+                        }
+                    }
+                }
+            }
+        }
+        Sep { }
+
+        if root.searching: Rectangle {
+            height: 32px;
+            background: Theme.accent-soft;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 8px;
+                spacing: 8px;
+                Text {
+                    text: root.search-banner;
+                    font-size: 11px;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                Btn {
+                    text: "Volver a carpeta";
+                    compact: true;
+                    kind: "primary";
+                    height: 26px;
+                    clicked => { Backend.pane-exit-search(root.side); }
+                }
+            }
+        }
 
         // File list
         Rectangle {
@@ -195,7 +362,15 @@ export component Pane inherits Rectangle {
                             }
                         }
                         Text {
-                            width: 150px;
+                            width: 72px;
+                            text: f.type;
+                            font-size: 11px;
+                            color: Theme.text-faint;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        Text {
+                            width: 130px;
                             text: f.date;
                             font-size: 12px;
                             color: Theme.text-dim;
@@ -216,7 +391,14 @@ export component Pane inherits Rectangle {
                     }
                     row-ta := TouchArea {
                         pointer-event(e) => {
-                            if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
+                            if e.button == PointerEventButton.right && e.kind == PointerEventKind.down {
+                                Backend.active-side = root.side;
+                                Backend.pane-context-select(root.side, i);
+                                root.menu-title = f.name;
+                                root.menu-sub = f.size;
+                                root.menu-open = true;
+                            } else if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
+                                root.menu-open = false;
                                 Backend.active-side = root.side;
                                 Backend.pane-click(root.side, i, e.modifiers.control, e.modifiers.shift);
                             }
@@ -246,6 +428,71 @@ export component Pane inherits Rectangle {
                     color: Theme.text-dim;
                     vertical-alignment: center;
                 }
+            }
+        }
+    }
+
+    // Right-click context menu (positioned inside pane, above all rows)
+    if root.menu-open: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        background: transparent;
+        TouchArea {
+            clicked => { root.menu-open = false; }
+        }
+        Rectangle {
+            x: 18px;
+            y: 120px;
+            width: min(290px, parent.width - 36px);
+            height: menu-layout.preferred-height + 12px;
+            background: Theme.surface;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.border;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: #00000080;
+            drop-shadow-offset-y: 4px;
+            TouchArea { }
+            menu-layout := VerticalLayout {
+                padding: 6px;
+                padding-top: 8px;
+                spacing: 1px;
+                Rectangle {
+                    height: 36px;
+                    VerticalLayout {
+                        padding-left: 8px;
+                        Text {
+                            text: root.menu-title;
+                            font-size: 12px;
+                            font-weight: 700;
+                            color: Theme.text;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: root.menu-sub;
+                            font-size: 10px;
+                            color: Theme.text-faint;
+                            overflow: elide;
+                        }
+                    }
+                }
+                Sep { }
+                MenuItemRow { label: "Abrir"; action: "open"; chosen(a) => { root.menu-open = false; root.menu-action(a); } }
+                MenuItemRow { label: "Copiar al otro panel"; action: "copy_other"; chosen(a) => { root.menu-open = false; root.menu-action(a); } }
+                MenuItemRow { label: "Mover al otro panel"; action: "move_other"; chosen(a) => { root.menu-open = false; root.menu-action(a); } }
+                MenuItemRow { label: "Renombrar"; action: "rename"; chosen(a) => { root.menu-open = false; root.menu-action(a); } }
+                MenuItemRow { label: "Eliminar"; action: "delete"; chosen(a) => { root.menu-open = false; root.menu-action(a); } }
+                MenuItemRow { label: "Copiar enlace público"; action: "link"; chosen(a) => { root.menu-open = false; root.menu-action(a); } }
+                Sep { }
+                MenuItemRow { label: "Propiedades y hash…"; action: "props"; chosen(a) => { root.menu-open = false; root.menu-action(a); } }
+                MenuItemRow { label: "Calcular tamaños de carpetas"; action: "sizes"; chosen(a) => { root.menu-open = false; root.menu-action(a); } }
+                MenuItemRow { label: "Mapa de ocupación (Treemap)"; action: "treemap"; chosen(a) => { root.menu-open = false; root.menu-action(a); } }
+                Sep { }
+                MenuItemRow { label: "Copiar comando copiar (PowerShell)"; action: "cmd_copy"; chosen(a) => { root.menu-open = false; root.menu-action(a); } }
+                MenuItemRow { label: "Copiar comando simulación (PowerShell)"; action: "cmd_dry"; chosen(a) => { root.menu-open = false; root.menu-action(a); } }
+                MenuItemRow { label: "Copiar comando listar carpeta"; action: "cmd_ls"; chosen(a) => { root.menu-open = false; root.menu-action(a); } }
             }
         }
     }
