@@ -204,6 +204,8 @@ public:
     OpResult delete_listed(const std::string &root, const std::vector<std::string> &rel_paths) const;
     OpResult rename(const std::string &from, const std::string &to, bool is_dir) const;
     std::string link(const std::string &spec) const;
+    // Computes hash via `rclone hashsum <MD5|SHA1> <spec>` using run_cli (profile + pass propagated). "" on failure.
+    std::string file_hash(const std::string &spec, const std::string &algo, std::string &err) const;
     struct About { int64_t total = -1, used = -1, free = -1; };
     std::optional<About> about(const std::string &spec) const;
 

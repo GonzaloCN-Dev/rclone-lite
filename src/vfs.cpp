@@ -565,17 +565,110 @@ std::string build_ps_rclone_command(const std::string &exe, const std::string &c
     return out;
 }
 
-TabCollection::TabCollection() {}
-size_t TabCollection::add_tab(int, const std::string &) { return static_cast<size_t>(-1); }
-bool TabCollection::remove_tab(int, const std::string &) { return false; }
-bool TabCollection::select_index(int, size_t) { return false; }
-bool TabCollection::select_id(int, const std::string &) { return false; }
-size_t TabCollection::count(int side) const { return side == 0 || side == 1 ? sides_[side].size() : 0; }
-size_t TabCollection::active_index(int) const { return 0; }
-std::string TabCollection::active_id(int) const { return {}; }
-std::string TabCollection::id_at(int, size_t) const { return {}; }
-std::vector<std::string> TabCollection::ids(int) const { return {}; }
-int TabCollection::index_of_id(int, const std::string &) const { return -1; }
-void TabCollection::set_tabs(int, std::vector<std::string>, int) {}
+TabCollection::TabCollection()
+{
+    sides_[0] = { "default-0" };
+    sides_[1] = { "default-1" };
+}
 
-} // namespace rl
+size_t TabCollection::add_tab(int side, const std::string &id)
+{
+    if (side != 0 && side != 1)
+        return static_cast<size_t>(-1);
+    auto &v = sides_[side];
+    if (v.size() >= 8)
+        return static_cast<size_t>(-1);
+    v.push_back(id.empty() ? "tab-" + std::to_string(v.size()) + "-" + std::to_string(id.size()) : id);
+    active_[side] = v.size() - 1;
+    return active_[side];
+}
+
+bool TabCollection::remove_tab(int side, const std::string &id)
+{
+    if (side != 0 && side != 1)
+        return false;
+    auto &v = sides_[side];
+    if (v.size() <= 1)
+        return false;
+    size_t idx = v.size();
+    for (size_t i = 0; i < v.size(); ++i)
+        if (v[i] == id) { idx = i; break; }
+    if (idx == v.size())
+        return false;
+    v.erase(v.begin() + static_cast<std::ptrdiff_t>(idx));
+    if (idx < active_[side])
+        --active_[side];
+    else if (active_[side] >= v.size())
+        active_[side] = v.size() - 1;
+    return true;
+}
+
+bool TabCollection::select_index(int side, size_t idx)
+{
+    if ((side != 0 && side != 1) || idx >= sides_[side].size())
+        return false;
+    active_[side] = idx;
+    return true;
+}
+
+bool TabCollection::select_id(int side, const std::string &id)
+{
+    const int idx = index_of_id(side, id);
+    if (idx < 0)
+        return false;
+    return select_index(side, static_cast<size_t>(idx));
+}
+
+size_t TabCollection::count(int side) const { return side == 0 || side == 1 ? sides_[side].size() : 0; }
+size_t TabCollection::active_index(int side) const { return (side == 0 || side == 1) ? active_[side] : 0; }
+
+std::string TabCollection::active_id(int side) const
+{
+    if (side != 0 && side != 1 || sides_[side].empty())
+        return {};
+    return sides_[side][active_[side]];
+}
+
+std::string TabCollection::id_at(int side, size_t i) const
+{
+    if ((side != 0 && side != 1) || i >= sides_[side].size())
+        return {};
+    return sides_[side][i];
+}
+
+std::vector<std::string> TabCollection::ids(int side) const
+{
+    return (side == 0 || side == 1) ? sides_[side] : std::vector<std::string>();
+}
+
+int TabCollection::index_of_id(int side, const std::string &id) const
+{
+    if (side != 0 && side != 1)
+        return -1;
+    for (size_t i = 0; i < sides_[side].size(); ++i)
+        if (sides_[side][i] == id)
+            return static_cast<int>(i);
+    return -1;
+}
+
+void TabCollection::set_tabs(int side, std::vector<std::string> ids, int active_idx)
+{
+    if (side != 0 && side != 1)
+        return;
+    std::vector<std::string> clean;
+    for (const auto &id : ids) {
+        if (id.empty())
+            continue;
+        bool dup = false;
+        for (const auto &c : clean)
+            if (c == id) { dup = true; break; }
+        if (!dup)
+            clean.push_back(id);
+        if (clean.size() >= 8)
+            break;
+    }
+    if (clean.empty())
+        clean.push_back("default-" + std::to_string(side));
+    sides_[side] = std::move(clean);
+    active_[side] = static_cast<size_t>(std::clamp(active_idx, 0, static_cast<int>(sides_[side].size()) - 1));
+}} // namespace rl

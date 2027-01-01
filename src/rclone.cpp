@@ -547,6 +547,61 @@ OpResult Rclone::rename(const std::string &from, const std::string &to, bool is_
     return { r.exit_code == 0, r.exit_code == 0 ? "" : error_text(r) };
 }
 
+std::string Rclone::file_hash(const std::string &spec, const std::string &algo, std::string &err) const
+{
+    err.clear();
+    if (!valid_path_spec(spec)) {
+        err = "La ruta del archivo no es válida.";
+        return {};
+    }
+    std::string a = algo;
+    for (auto &c : a)
+        if (c >= 'a' && c <= 'z')
+            c = static_cast<char>(c - 'a' + 'A');
+    const bool is_sha1 = (a == "SHA1" || a == "SHA-1");
+    const std::string kind = is_sha1 ? "SHA1" : "MD5";
+    const size_t want_len = is_sha1 ? 40 : 32;
+
+    auto r = run_cli({ "hashsum", kind, spec }, {}, {}, nullptr);
+    if (!r.started) {
+        err = "No se pudo ejecutar rclone para calcular el hash.";
+        return {};
+    }
+    if (r.exit_code == 0) {
+        std::istringstream in(r.out);
+        std::string line;
+        while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            size_t s = 0;
+            while (s < line.size() && (line[s] == ' ' || line[s] == '\t'))
+                ++s;
+            size_t e = s;
+            while (e < line.size() && line[e] != ' ' && line[e] != '\t')
+                ++e;
+            if (e - s != want_len)
+                continue;
+            std::string hex = line.substr(s, want_len);
+            bool ok = true;
+            for (auto &c : hex) {
+                if (!std::isxdigit(static_cast<unsigned char>(c))) {
+                    ok = false;
+                    break;
+                }
+                if (c >= 'A' && c <= 'Z')
+                    c = static_cast<char>(c - 'A' + 'a');
+            }
+            if (ok)
+                return hex;
+        }
+    }
+    std::string msg = r.err;
+    while (!msg.empty() && (msg.back() == '\n' || msg.back() == '\r'))
+        msg.pop_back();
+    err = msg.empty() ? "El proveedor no devolvió hash para este archivo (puede no soportarlo)." : msg.substr(0, 300);
+    return {};
+}
+
 std::string Rclone::link(const std::string &spec) const
 {
     auto r = run_cli({ "link", spec });
