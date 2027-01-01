@@ -4,7 +4,7 @@ import { Icon, IconBtn, Btn, Badge, Sep, Spinner } from "widgets.slint";
 import { Pane } from "explorer.slint";
 import { TransferPanel } from "transfers.slint";
 import { RemotesPage, JobsPage, MountsPage, HistoryPage, SettingsPage } from "pages.slint";
-import { ConfirmDialog, JobDialog, RemoteWizard, MountDialog, ComparePanel, PlanDialog } from "dialogs.slint";
+import { ConfirmDialog, JobDialog, RemoteWizard, MountDialog, ComparePanel, PlanDialog, PropertiesDialog } from "dialogs.slint";
 
 export { Backend, Theme }
 
@@ -215,6 +215,9 @@ component ExplorerPage inherits Rectangle {
                     active-tab: Backend.left-active-tab;
                     filter-text: Backend.left-filter-text;
                     sizes-busy: Backend.left-sizes-busy;
+                    searching: Backend.left-searching;
+                    search-banner: Backend.left-search-banner;
+                    menu-action(a) => { Backend.context-action(0, a); }
                 }
                 Pane {
                     side: 1;
@@ -232,6 +235,9 @@ component ExplorerPage inherits Rectangle {
                     active-tab: Backend.right-active-tab;
                     filter-text: Backend.right-filter-text;
                     sizes-busy: Backend.right-sizes-busy;
+                    searching: Backend.right-searching;
+                    search-banner: Backend.right-search-banner;
+                    menu-action(a) => { Backend.context-action(1, a); }
                 }
             }
         }
@@ -266,7 +272,7 @@ export component AppWindow inherits Window {
         init => { self.focus(); }
         capture-key-pressed(event) => {
             if Backend.page == 0 && Backend.dialog == "" && !Backend.job-editing && !Backend.compare-open
-                    && !Backend.explorer-text-input-focused {
+                    && !Backend.plan-open && !Backend.props-open && !Backend.explorer-text-input-focused {
                 if event.text == Key.F2 {
                     Backend.rename-selected();
                     EventResult.accept
@@ -462,6 +468,10 @@ export component AppWindow inherits Window {
         height: parent.height;
     }
     if Backend.compare-open: ComparePanel {
+        width: parent.width;
+        height: parent.height;
+    }
+    if Backend.props-open: PropertiesDialog {
         width: parent.width;
         height: parent.height;
     }

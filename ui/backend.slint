@@ -71,6 +71,20 @@ export global Backend {
     in property <bool> right-sizes-busy: false;
     callback pane-calc-sizes(int);
     callback pane-cancel-sizes(int);
+    callback pane-context-select(int, int);
+    callback context-action(int, string);
+
+    in property <bool> props-open: false;
+    in property <string> props-name: "";
+    in property <string> props-path: "";
+    in property <string> props-type: "";
+    in property <string> props-size: "";
+    in property <string> props-date: "";
+    in property <string> props-hash: "";
+    in property <bool> props-hash-busy: false;
+    callback props-close();
+    callback props-request-hash(string);
+    callback props-copy-hash();
 
     callback copy-selected(bool);
     callback move-selected(bool);
