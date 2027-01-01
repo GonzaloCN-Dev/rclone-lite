@@ -5,6 +5,8 @@ import { Pane } from "explorer.slint";
 import { TransferPanel } from "transfers.slint";
 import { RemotesPage, JobsPage, MountsPage, HistoryPage, SettingsPage } from "pages.slint";
 import { ConfirmDialog, JobDialog, RemoteWizard, MountDialog, ComparePanel, PlanDialog, PropertiesDialog } from "dialogs.slint";
+import { PaletteDialog } from "palette.slint";
+import { TreemapDialog } from "treemap.slint";
 
 export { Backend, Theme }
 
@@ -271,7 +273,14 @@ export component AppWindow inherits Window {
     keyboard_scope := FocusScope {
         init => { self.focus(); }
         capture-key-pressed(event) => {
-            if Backend.page == 0 && Backend.dialog == "" && !Backend.job-editing && !Backend.compare-open
+            if Backend.palette-open || Backend.treemap-open {
+                EventResult.reject
+            } else if event.modifiers.control && (event.text == "k" || event.text == "K")
+                    && Backend.dialog == "" && !Backend.job-editing && !Backend.compare-open
+                    && !Backend.plan-open && !Backend.props-open {
+                Backend.palette-show();
+                EventResult.accept
+            } else if Backend.page == 0 && Backend.dialog == "" && !Backend.job-editing && !Backend.compare-open
                     && !Backend.plan-open && !Backend.props-open && !Backend.explorer-text-input-focused {
                 if event.text == Key.F2 {
                     Backend.rename-selected();
@@ -472,6 +481,14 @@ export component AppWindow inherits Window {
         height: parent.height;
     }
     if Backend.props-open: PropertiesDialog {
+        width: parent.width;
+        height: parent.height;
+    }
+    if Backend.palette-open: PaletteDialog {
+        width: parent.width;
+        height: parent.height;
+    }
+    if Backend.treemap-open: TreemapDialog {
         width: parent.width;
         height: parent.height;
     }

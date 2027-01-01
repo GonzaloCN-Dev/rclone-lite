@@ -5,6 +5,7 @@
 #include "config_crypto.h"
 #include "explorer_store.h"
 #include "vfs.h"
+#include "close_policy.h"
 #include "queue.h"
 #include "rc.h"
 #include "rclone_manager.h"
@@ -320,6 +321,9 @@ private:
     void apply_pane_filter(int side);
     void start_folder_sizes(int side);
     void start_recursive_search(int side, const std::string &query);
+    void show_palette();
+    void refresh_palette_model();
+    void run_palette_command(const std::string &id);
     void pane_click(int side, int row, bool ctrl, bool shift);
     void pane_open(int side, int row);
     void pane_remote(int side, int index);
@@ -438,6 +442,8 @@ private:
     bool pending_daemon_apply_ = false;
     std::string props_spec_;
     int props_gen_ = 0;
+    std::string palette_query_;
+    std::shared_ptr<slint::VectorModel<CommandRow>> palette_model_ = std::make_shared<slint::VectorModel<CommandRow>>();
     std::map<std::string, std::function<void()>> retry_actions_;
     std::shared_ptr<PlanCollector> last_plan_;
     std::shared_ptr<slint::VectorModel<PlanRow>> plan_rows_ = std::make_shared<slint::VectorModel<PlanRow>>();
@@ -1283,6 +1289,158 @@ void Controller::start_recursive_search(int side, const std::string &query)
             }
         });
     });
+}
+
+void Controller::show_palette()
+{
+    palette_query_.clear();
+    B().set_palette_query(S(""));
+    B().set_palette_open(true);
+    B().set_explorer_text_input_focused(false);
+    refresh_palette_model();
+}
+
+void Controller::refresh_palette_model()
+{
+    std::vector<CommandItem> all;
+    const char *pages[] = { "Explorador", "Remotos", "Trabajos", "Montajes", "Historial", "Ajustes" };
+    for (int i = 0; i < 6; ++i)
+        all.push_back({ "page." + std::to_string(i), std::string("Ir a ") + pages[i], "Cambiar de sección", 80 });
+
+    all.push_back({ "act.tab_new", "Nueva pestaña en el panel activo", "Abre otra carpeta sin perder la actual (Ctrl+T)", 95 });
+    all.push_back({ "act.tab_close", "Cerrar pestaña actual del panel activo", "Atajo Ctrl+W", 60 });
+    all.push_back({ "act.sizes", "Calcular tamaños de carpetas del panel activo", "Escaneo recursivo con progreso", 90 });
+    all.push_back({ "act.fav", "Marcar o desmarcar carpeta actual en Favoritos", "Atajo Ctrl+D", 85 });
+    all.push_back({ "act.refresh", "Actualizar carpeta ignorando la caché", "Atajo Ctrl+F5", 88 });
+    all.push_back({ "act.copy", "Copiar selección al otro panel", "Atajo F5", 70 });
+    all.push_back({ "act.move", "Mover selección al otro panel", "Atajo F6", 70 });
+    all.push_back({ "act.new_folder", "Carpeta nueva en el panel activo", "Atajo F7", 65 });
+    all.push_back({ "act.rename", "Renombrar elemento seleccionado", "Atajo F2", 65 });
+    all.push_back({ "act.delete", "Eliminar selección (con confirmación)", "Atajo F8", 50 });
+    all.push_back({ "act.compare", "Comparar carpetas de ambos paneles", "Abre la vista de comparación", 65 });
+    all.push_back({ "act.sync", "Crear trabajo de sincronización", "Asistente de trabajos con vista previa", 65 });
+    all.push_back({ "act.queue_pause", "Pausar o reanudar la cola de transferencias", "Las tareas en marcha continúan", 60 });
+    all.push_back({ "act.updates", "Buscar actualizaciones de Rclone Lite", "Comprobar en GitHub si hay versión nueva", 50 });
+    all.push_back({ "cmd.ls_active", "Copiar comando PowerShell para listar carpeta del panel activo", "Copia el comando al portapapeles", 45 });
+
+    for (const auto &r : remotes_) {
+        all.push_back({ "remL." + r.name, "Abrir remoto " + r.name + " en panel izquierdo", "Ir a la raíz del remoto", 60 });
+        all.push_back({ "remR." + r.name, "Abrir remoto " + r.name + " en panel derecho", "Ir a la raíz del remoto", 60 });
+    }
+    for (const auto &j : store_.jobs) {
+        all.push_back({ "jrun." + j.id, "Ejecutar trabajo: " + j.name, j.source + "  →  " + (j.destinations.empty() ? std::string() : j.destinations.front()), 55 });
+        all.push_back({ "jsim." + j.id, "Simular trabajo (dry-run): " + j.name, "Vista previa de cambios sin modificar archivos", 48 });
+    }
+    for (size_t i = 0; i < favorites_.size(); ++i)
+        all.push_back({ "fav." + std::to_string(i), "Ir a favorito: " + favorites_[i].label,
+                       favorites_[i].remote.empty() ? favorites_[i].path : favorites_[i].remote + ":" + favorites_[i].path, 58 });
+
+    auto ranked = rank_commands(all, palette_query_, 40);
+    std::vector<CommandRow> rows;
+    for (const auto &it : ranked)
+        rows.push_back({ S(it.id), S(it.title), S(it.hint) });
+    palette_model_->set_vector(std::move(rows));
+}
+
+void Controller::run_palette_command(const std::string &id)
+{
+    B().set_palette_open(false);
+    palette_query_.clear();
+    B().set_palette_query(S(""));
+    B().set_explorer_text_input_focused(false);
+
+    const int side = B().get_active_side();
+    auto prefix = [&](const char *p) { return id.rfind(p, 0) == 0; };
+
+    if (prefix("page.")) {
+        const int pg = std::atoi(id.c_str() + 5);
+        if (pg >= 0 && pg <= 5)
+            B().set_page(pg);
+    } else if (prefix("remL.")) {
+        const std::string name = id.substr(5);
+        navigate(0, name, "");
+        B().set_active_side(0);
+    } else if (prefix("remR.")) {
+        const std::string name = id.substr(5);
+        navigate(1, name, "");
+        B().set_active_side(1);
+    } else if (prefix("jrun.") || prefix("jsim.")) {
+        const std::string jid = id.substr(5);
+        Job *job = store_.find_job(jid);
+        if (!job) {
+            toast("El trabajo ya no existe.", true);
+        } else if (id.rfind("jsim.", 0) == 0) {
+            run_job(jid, true, "manual");
+        } else if ((job->options.mode == "sync" || job->options.mode == "bisync") && !job->options.dry_run) {
+            preview_sync_then_confirm(jid);
+        } else {
+            run_job(jid, false, "manual");
+        }
+    } else if (prefix("fav.")) {
+        const int idx = std::atoi(id.c_str() + 4);
+        if (idx >= 0 && idx < static_cast<int>(favorites_.size()))
+            navigate(side, favorites_[static_cast<size_t>(idx)].remote, favorites_[static_cast<size_t>(idx)].path);
+    } else if (id == "act.tab_new") {
+        const std::string old_remote = cur(side).remote, old_path = cur(side).path;
+        auto ps = std::make_shared<PaneState>();
+        ps->remote = old_remote; ps->path = old_path;
+        if (tab_cols_.add_tab(side, ps->id) != static_cast<size_t>(-1)) {
+            tab_map_[ps->id] = ps;
+            switch_to_active_tab(side);
+        } else {
+            toast("Cada panel admite como máximo 8 pestañas.", true);
+        }
+    } else if (id == "act.tab_close") {
+        if (tab_cols_.count(side) <= 1) {
+            toast("Cada panel conserva al menos una pestaña abierta.");
+        } else {
+            const std::string tid = tab_cols_.active_id(side);
+            tab_cols_.remove_tab(side, tid);
+            tab_map_.erase(tid);
+            switch_to_active_tab(side);
+        }
+    } else if (id == "act.sizes") {
+        start_folder_sizes(side);
+    } else if (id == "act.fav") {
+        // Reuse the exact toggle callback logic inline.
+        auto &p = cur(side);
+        auto it = std::find_if(favorites_.begin(), favorites_.end(), [&](const FavoriteItem &f) {
+            return f.remote == p.remote && f.path == p.path;
+        });
+        if (it != favorites_.end()) favorites_.erase(it);
+        else if (favorites_.size() < 50) favorites_.push_back({ short_tab_title(p.remote, p.path), p.remote, p.path });
+        refresh_favorites_ui();
+        save_explorer_tabs();
+    } else if (id == "act.refresh") {
+        dir_cache_.invalidate_prefix(cur(side).spec());
+        load(side, true);
+    } else if (id == "act.copy") {
+        transfer_selected(side == 0, false);
+    } else if (id == "act.move") {
+        transfer_selected(side == 0, true);
+    } else if (id == "act.new_folder") {
+        new_folder();
+    } else if (id == "act.rename") {
+        rename_selected();
+    } else if (id == "act.delete") {
+        delete_selected();
+    } else if (id == "act.compare") {
+        start_compare();
+    } else if (id == "act.sync") {
+        open_job_form(nullptr, true);
+    } else if (id == "act.queue_pause") {
+        queue_paused_ = !queue_paused_;
+        B().set_queue_paused(queue_paused_);
+        pump_queue();
+    } else if (id == "act.updates") {
+        check_updates(true);
+    } else if (id == "cmd.ls_active") {
+        if (!cur(side).drives_view() && !rc_.executable().empty()) {
+            plat::set_clipboard(build_ps_rclone_command(rc_.executable(), store_.settings.rclone_config_path,
+                                                        "lsjson", cur(side).spec(), "", false));
+            toast("Comando de listado copiado al portapapeles.");
+        }
+    }
 }
 
 void Controller::start_folder_sizes(int side)
@@ -4229,6 +4387,10 @@ void Controller::bind_callbacks()
             cur(side).selected.insert(e.name);
         apply_selection(side);
     });
+    b.on_palette_show([this] { show_palette(); });
+    b.on_palette_close([this] { B().set_palette_open(false); palette_query_.clear(); B().set_palette_query(S("")); });
+    b.on_palette_query_changed([this](slint::SharedString q) { palette_query_ = T(q); refresh_palette_model(); });
+    b.on_palette_run_id([this](slint::SharedString id) { run_palette_command(T(id)); });
     b.on_pane_context_select([this](int side, int row) {
         auto &p = cur(side);
         if (row < 0 || row >= static_cast<int>(p.entries.size()))
@@ -4777,6 +4939,7 @@ void Controller::start()
     b.set_left_tabs(left_tabs_model_);
     b.set_right_tabs(right_tabs_model_);
     b.set_favorites(fav_model_);
+    b.set_palette_items(palette_model_);
     b.set_left_files(cur(0).model);
     b.set_right_files(cur(1).model);
     b.set_remotes(remote_rows_);

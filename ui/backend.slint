@@ -1,4 +1,4 @@
-import { FileRow, RemoteRow, TransferRow, CompareRow, JobRow, HistoryRow, MountRow, LogRow, FieldRow, JobForm, MountForm, PlanRow } from "types.slint";
+import { FileRow, RemoteRow, TransferRow, CompareRow, JobRow, HistoryRow, MountRow, LogRow, FieldRow, JobForm, MountForm, PlanRow, CommandRow, TreeCellRow, TreeItemRow } from "types.slint";
 
 export global Backend {
     in-out property <int> page: 0;
@@ -85,6 +85,28 @@ export global Backend {
     callback props-close();
     callback props-request-hash(string);
     callback props-copy-hash();
+
+    in property <bool> palette-open: false;
+    in property <[CommandRow]> palette-items;
+    in-out property <string> palette-query: "";
+    callback palette-show();
+    callback palette-close();
+    callback palette-query-changed(string);
+    callback palette-run-id(string);
+
+    in property <bool> treemap-open: false;
+    in property <bool> treemap-busy: false;
+    in property <string> treemap-title: "";
+    in property <string> treemap-status: "";
+    in property <string> treemap-crumbs: "";
+    in property <[TreeCellRow]> treemap-cells;
+    in property <[TreeItemRow]> treemap-top-items;
+    callback treemap-open-pane(int);
+    callback treemap-close();
+    callback treemap-cancel();
+    callback treemap-drill(string);
+    callback treemap-up();
+    callback treemap-open-in-pane();
 
     callback copy-selected(bool);
     callback move-selected(bool);

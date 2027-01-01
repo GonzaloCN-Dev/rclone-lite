@@ -25,6 +25,31 @@ export struct TransferRow {
     can-retry: bool,
 }
 
+export struct CommandRow {
+    id: string,
+    title: string,
+    hint: string,
+}
+
+export struct TreeCellRow {
+    label: string,
+    detail: string,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    shade: int,
+    is-dir: bool,
+    rel: string,
+}
+
+export struct TreeItemRow {
+    label: string,
+    detail: string,
+    rel: string,
+    is-dir: bool,
+}
+
 export struct PlanRow {
     action: string,
     path: string,
