@@ -133,12 +133,61 @@ component ExplorerPage inherits Rectangle {
                 }
                 Text {
                     height: 16px;
-                    text: "Atajos: F2 renombrar · F5 copiar · F6 mover · F7 carpeta nueva · F8 eliminar";
+                    text: "Atajos: F2 renombrar · F5 copiar · F6 mover · F7 carpeta nueva · F8 eliminar · Ctrl+K paleta · Ctrl+T pestaña · Ctrl+F5 actualizar";
                     font-size: 10px;
                     color: Theme.text-faint;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
+            }
+        }
+
+        // Favorites bar
+        if Backend.favorites.length > 0: Rectangle {
+            height: 32px;
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 6px;
+                Text {
+                    text: "Favoritos:";
+                    font-size: 11px;
+                    color: Theme.text-dim;
+                    vertical-alignment: center;
+                }
+                for f[i] in Backend.favorites: Rectangle {
+                    visible: i < 10;
+                    height: 24px;
+                    y: 4px;
+                    min-width: 40px;
+                    max-width: 150px;
+                    horizontal-stretch: 1;
+                    border-radius: 6px;
+                    background: ft.has-hover ? Theme.hover : Theme.surface2;
+                    Text {
+                        text: f;
+                        font-size: 11px;
+                        color: Theme.text;
+                        x: 8px;
+                        width: parent.width - 30px;
+                        height: parent.height;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    ft := TouchArea {
+                        mouse-cursor: MouseCursor.pointer;
+                        clicked => { Backend.fav-open(i); }
+                    }
+                    IconBtn {
+                        x: parent.width - 22px;
+                        y: 3px;
+                        box: 18px;
+                        glyph: "\u{E711}";
+                        tint: Theme.text-faint;
+                        clicked => { Backend.fav-remove(i); }
+                    }
+                }
+                Rectangle { horizontal-stretch: 4; }
             }
         }
 
@@ -162,6 +211,10 @@ component ExplorerPage inherits Rectangle {
                     summary: Backend.left-summary;
                     sort-key: Backend.left-sort-key;
                     sort-asc: Backend.left-sort-asc;
+                    tabs: Backend.left-tabs;
+                    active-tab: Backend.left-active-tab;
+                    filter-text: Backend.left-filter-text;
+                    sizes-busy: Backend.left-sizes-busy;
                 }
                 Pane {
                     side: 1;
@@ -175,6 +228,10 @@ component ExplorerPage inherits Rectangle {
                     summary: Backend.right-summary;
                     sort-key: Backend.right-sort-key;
                     sort-asc: Backend.right-sort-asc;
+                    tabs: Backend.right-tabs;
+                    active-tab: Backend.right-active-tab;
+                    filter-text: Backend.right-filter-text;
+                    sizes-busy: Backend.right-sizes-busy;
                 }
             }
         }
@@ -214,7 +271,20 @@ export component AppWindow inherits Window {
                     Backend.rename-selected();
                     EventResult.accept
                 } else if event.text == Key.F5 {
-                    Backend.copy-selected(Backend.active-side == 0);
+                    if (event.modifiers.control) {
+                        Backend.pane-hard-refresh(Backend.active-side);
+                    } else {
+                        Backend.copy-selected(Backend.active-side == 0);
+                    }
+                    EventResult.accept
+                } else if event.modifiers.control && (event.text == "t" || event.text == "T") {
+                    Backend.tab-new(Backend.active-side);
+                    EventResult.accept
+                } else if event.modifiers.control && (event.text == "w" || event.text == "W") {
+                    Backend.tab-close(Backend.active-side, (Backend.active-side == 0 ? Backend.left-active-tab : Backend.right-active-tab));
+                    EventResult.accept
+                } else if event.modifiers.control && (event.text == "d" || event.text == "D") {
+                    Backend.pane-favorite-toggle();
                     EventResult.accept
                 } else if event.text == Key.F6 {
                     Backend.move-selected(Backend.active-side == 0);

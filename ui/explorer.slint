@@ -49,6 +49,10 @@ export component Pane inherits Rectangle {
     in property <string> summary;
     in property <string> sort-key;
     in property <bool> sort-asc;
+    in property <[string]> tabs;
+    in property <int> active-tab: 0;
+    in property <string> filter-text;
+    in property <bool> sizes-busy: false;
 
     background: Theme.surface;
     border-radius: 10px;
@@ -67,6 +71,57 @@ export component Pane inherits Rectangle {
     }
 
     VerticalLayout {
+        // Tabs bar
+        Rectangle {
+            height: 32px;
+            background: Theme.surface2;
+            HorizontalLayout {
+                padding-left: 4px;
+                padding-right: 4px;
+                padding-top: 3px;
+                padding-bottom: 3px;
+                spacing: 3px;
+                for t[i] in root.tabs: Rectangle {
+                    min-width: 38px;
+                    max-width: 165px;
+                    horizontal-stretch: 1;
+                    border-radius: 5px;
+                    background: i == root.active-tab ? Theme.surface : (tab-ta.has-hover ? Theme.hover : transparent);
+                    Text {
+                        text: t;
+                        font-size: 11px;
+                        font-weight: i == root.active-tab ? 600 : 400;
+                        color: i == root.active-tab ? Theme.text : Theme.text-dim;
+                        x: 8px;
+                        width: parent.width - (root.tabs.length > 1 ? 30px : 14px);
+                        height: parent.height;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    tab-ta := TouchArea {
+                        mouse-cursor: MouseCursor.pointer;
+                        clicked => { Backend.tab-select(root.side, i); }
+                    }
+                    if root.tabs.length > 1: IconBtn {
+                        x: parent.width - 23px;
+                        y: (parent.height - self.height) / 2;
+                        box: 20px;
+                        glyph: "\u{E711}";
+                        tint: Theme.text-faint;
+                        clicked => { Backend.tab-close(root.side, i); }
+                    }
+                }
+                Rectangle { horizontal-stretch: 2; }
+                IconBtn {
+                    box: 24px;
+                    glyph: "\u{E710}";
+                    enabled: root.tabs.length < 8;
+                    clicked => { Backend.tab-new(root.side); }
+                }
+            }
+        }
+        Sep { }
+
         // Source selector + path
         Rectangle {
             height: 48px;
@@ -83,8 +138,11 @@ export component Pane inherits Rectangle {
                 }
                 IconBtn {
                     glyph: "\u{E72B}";
-                    enabled: !root.loading;
                     clicked => { Backend.pane-back(root.side); }
+                }
+                IconBtn {
+                    glyph: "\u{E72A}";
+                    clicked => { Backend.pane-forward(root.side); }
                 }
                 IconBtn {
                     glyph: "\u{E74A}";
@@ -100,6 +158,10 @@ export component Pane inherits Rectangle {
                 IconBtn {
                     glyph: "\u{E8DA}";
                     clicked => { Backend.pane-browse(root.side); }
+                }
+                IconBtn {
+                    glyph: "\u{E734}";
+                    clicked => { Backend.pane-favorite-toggle(); }
                 }
                 IconBtn {
                     glyph: "\u{E72C}";
@@ -122,7 +184,15 @@ export component Pane inherits Rectangle {
                     clicked => { Backend.pane-sort(root.side, "name"); }
                 }
                 HeaderCell {
-                    width: 150px;
+                    width: 72px;
+                    text: "Tipo";
+                    key: "type";
+                    sort-key: root.sort-key;
+                    sort-asc: root.sort-asc;
+                    clicked => { Backend.pane-sort(root.side, "type"); }
+                }
+                HeaderCell {
+                    width: 130px;
                     text: "Modificado";
                     key: "date";
                     sort-key: root.sort-key;
@@ -137,6 +207,37 @@ export component Pane inherits Rectangle {
                     sort-key: root.sort-key;
                     sort-asc: root.sort-asc;
                     clicked => { Backend.pane-sort(root.side, "size"); }
+                }
+            }
+        }
+        Sep { }
+
+        // Filter & sizes toolbar
+        Rectangle {
+            height: 38px;
+            background: Theme.surface;
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 6px;
+                TextField {
+                    value: root.filter-text;
+                    placeholder: "Filtrar esta carpeta… (Enter: buscar en subcarpetas)";
+                    edited(t) => { Backend.pane-filter-changed(root.side, t); }
+                    accepted(t) => { Backend.pane-recursive-search(root.side, t); }
+                    changed has-focus => { Backend.explorer-text-input-focused = self.has-focus; }
+                }
+                Btn {
+                    compact: true;
+                    text: root.sizes-busy ? "Cancelar tamaños" : "Tamaños";
+                    enabled: root.remote-index >= 0 && !(root.remote-index == 0 && root.path == "");
+                    clicked => {
+                        if (root.sizes-busy) {
+                            Backend.pane-cancel-sizes(root.side);
+                        } else {
+                            Backend.pane-calc-sizes(root.side);
+                        }
+                    }
                 }
             }
         }
@@ -195,7 +296,15 @@ export component Pane inherits Rectangle {
                             }
                         }
                         Text {
-                            width: 150px;
+                            width: 72px;
+                            text: f.type;
+                            font-size: 11px;
+                            color: Theme.text-faint;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        Text {
+                            width: 130px;
                             text: f.date;
                             font-size: 12px;
                             color: Theme.text-dim;

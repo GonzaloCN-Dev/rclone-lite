@@ -41,6 +41,36 @@ export global Backend {
     callback pane-select-all(int);
     callback pane-sort(int, string);
     callback pane-browse(int);
+    callback pane-forward(int);
+    callback pane-hard-refresh(int);
+
+    in property <[string]> left-tabs;
+    in property <[string]> right-tabs;
+    in property <int> left-active-tab: 0;
+    in property <int> right-active-tab: 0;
+    callback tab-select(int, int);
+    callback tab-new(int);
+    callback tab-close(int, int);
+
+    in property <[string]> favorites;
+    callback pane-favorite-toggle();
+    callback fav-open(int);
+    callback fav-remove(int);
+
+    in-out property <string> left-filter-text;
+    in-out property <string> right-filter-text;
+    callback pane-filter-changed(int, string);
+    in property <bool> left-searching: false;
+    in property <bool> right-searching: false;
+    in property <string> left-search-banner: "";
+    in property <string> right-search-banner: "";
+    callback pane-recursive-search(int, string);
+    callback pane-exit-search(int);
+    callback pane-cancel-search(int);
+    in property <bool> left-sizes-busy: false;
+    in property <bool> right-sizes-busy: false;
+    callback pane-calc-sizes(int);
+    callback pane-cancel-sizes(int);
 
     callback copy-selected(bool);
     callback move-selected(bool);
