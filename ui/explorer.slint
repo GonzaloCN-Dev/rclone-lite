@@ -255,7 +255,13 @@ export component Pane inherits Rectangle {
                     placeholder: "Filtrar esta carpeta… (Enter: buscar en subcarpetas)";
                     edited(t) => { Backend.pane-filter-changed(root.side, t); }
                     accepted(t) => { Backend.pane-recursive-search(root.side, t); }
-                    changed has-focus => { Backend.explorer-text-input-focused = self.has-focus; }
+                }
+                Btn {
+                    compact: true;
+                    height: 28px;
+                    text: "Mapa";
+                    enabled: root.remote-index >= 0 && !(root.remote-index == 0 && root.path == "");
+                    clicked => { Backend.treemap-open-pane(root.side); }
                 }
                 Btn {
                     compact: true;
@@ -478,6 +484,7 @@ export component Pane inherits Rectangle {
                 Sep { }
                 MenuItemRow { label: "Propiedades y hash…"; action: "props"; chosen(a) => { root.menu-open = false; root.menu-action(a); } }
                 MenuItemRow { label: "Calcular tamaños de carpetas"; action: "sizes"; chosen(a) => { root.menu-open = false; root.menu-action(a); } }
+                MenuItemRow { label: "Mapa de ocupación (Treemap)"; action: "treemap"; chosen(a) => { root.menu-open = false; root.menu-action(a); } }
                 Sep { }
                 MenuItemRow { label: "Copiar comando copiar (PowerShell)"; action: "cmd_copy"; chosen(a) => { root.menu-open = false; root.menu-action(a); } }
                 MenuItemRow { label: "Copiar comando simulación (PowerShell)"; action: "cmd_dry"; chosen(a) => { root.menu-open = false; root.menu-action(a); } }

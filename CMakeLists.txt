@@ -129,6 +129,7 @@ if(BUILD_TESTING)
         src/secrets.cpp
         src/slots.cpp
         src/store.cpp
+        src/vfs.cpp
     )
     set_target_properties(RcloneLiteRcloneIntegrationTests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
     target_include_directories(RcloneLiteRcloneIntegrationTests PRIVATE src)

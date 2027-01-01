@@ -324,6 +324,9 @@ private:
     void show_palette();
     void refresh_palette_model();
     void run_palette_command(const std::string &id);
+    void open_treemap(int side);
+    void start_treemap_scan();
+    void rebuild_treemap_view();
     void pane_click(int side, int row, bool ctrl, bool shift);
     void pane_open(int side, int row);
     void pane_remote(int side, int index);
@@ -444,6 +447,15 @@ private:
     int props_gen_ = 0;
     std::string palette_query_;
     std::shared_ptr<slint::VectorModel<CommandRow>> palette_model_ = std::make_shared<slint::VectorModel<CommandRow>>();
+    std::shared_ptr<slint::VectorModel<TreeCellRow>> tm_cells_model_ = std::make_shared<slint::VectorModel<TreeCellRow>>();
+    std::shared_ptr<slint::VectorModel<TreeItemRow>> tm_top_model_ = std::make_shared<slint::VectorModel<TreeItemRow>>();
+    std::string tm_root_spec_, tm_focus_rel_;
+    int tm_side_ = 0;
+    std::atomic<uint64_t> tm_gen_ { 0 };
+    std::shared_ptr<std::atomic<bool>> tm_cancel_;
+    std::vector<Entry> tm_files_;
+    int64_t tm_total_bytes_ = 0, tm_dirs_visited_ = 0;
+    bool tm_partial_ = false;
     std::map<std::string, std::function<void()>> retry_actions_;
     std::shared_ptr<PlanCollector> last_plan_;
     std::shared_ptr<slint::VectorModel<PlanRow>> plan_rows_ = std::make_shared<slint::VectorModel<PlanRow>>();
@@ -1322,6 +1334,8 @@ void Controller::refresh_palette_model()
     all.push_back({ "act.queue_pause", "Pausar o reanudar la cola de transferencias", "Las tareas en marcha continúan", 60 });
     all.push_back({ "act.updates", "Buscar actualizaciones de Rclone Lite", "Comprobar en GitHub si hay versión nueva", 50 });
     all.push_back({ "cmd.ls_active", "Copiar comando PowerShell para listar carpeta del panel activo", "Copia el comando al portapapeles", 45 });
+    all.push_back({ "tm.left", "Abrir mapa de ocupación (Treemap) del panel izquierdo", "Visualiza qué carpetas ocupan más espacio", 66 });
+    all.push_back({ "tm.right", "Abrir mapa de ocupación (Treemap) del panel derecho", "Visualiza qué carpetas ocupan más espacio", 66 });
 
     for (const auto &r : remotes_) {
         all.push_back({ "remL." + r.name, "Abrir remoto " + r.name + " en panel izquierdo", "Ir a la raíz del remoto", 60 });
@@ -1432,6 +1446,10 @@ void Controller::run_palette_command(const std::string &id)
         queue_paused_ = !queue_paused_;
         B().set_queue_paused(queue_paused_);
         pump_queue();
+    } else if (id == "tm.left") {
+        open_treemap(0);
+    } else if (id == "tm.right") {
+        open_treemap(1);
     } else if (id == "act.updates") {
         check_updates(true);
     } else if (id == "cmd.ls_active") {
@@ -1441,6 +1459,92 @@ void Controller::run_palette_command(const std::string &id)
             toast("Comando de listado copiado al portapapeles.");
         }
     }
+}
+
+void Controller::open_treemap(int side)
+{
+    auto &p = cur(side);
+    if (p.drives_view() || p.spec().empty()) {
+        toast("Abre una carpeta o remoto para ver su mapa de ocupación.", true);
+        return;
+    }
+    if (tm_cancel_)
+        tm_cancel_->store(true);
+    tm_side_ = side;
+    tm_root_spec_ = p.spec();
+    tm_focus_rel_.clear();
+    tm_files_.clear();
+    tm_total_bytes_ = 0;
+    tm_dirs_visited_ = 0;
+    B().set_treemap_title(S("Mapa de ocupación — " + tm_root_spec_));
+    B().set_treemap_open(true);
+    B().set_treemap_crumbs(S(tm_root_spec_));
+    rebuild_treemap_view();
+    start_treemap_scan();
+}
+
+void Controller::start_treemap_scan()
+{
+    if (tm_cancel_)
+        tm_cancel_->store(true);
+    auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
+    tm_cancel_ = cancel_flag;
+    const uint64_t gen = ++tm_gen_;
+    const std::string root_spec = tm_root_spec_;
+    B().set_treemap_busy(true);
+    B().set_treemap_status(S("Explorando carpetas por niveles…"));
+
+    spawn([this, root_spec, gen, cancel_flag] {
+        auto last_ms = std::make_shared<std::atomic<int64_t>>(0);
+        ListDirFn list_fn = [this](const std::string &s, std::string &err) { return rc_.list(s, &err); };
+        WalkResult wr = bfs_walk_files(root_spec, list_fn, [](const std::string &) { return true; },
+                                       200000, cancel_flag.get(), [this, gen, last_ms](const WalkProgress &prog) mutable {
+            const int64_t now = now_unix_ms();
+            if (now - last_ms->load() < 500 || tm_gen_.load() != gen)
+                return;
+            last_ms->store(now);
+            const std::string txt = "Explorando… " + std::to_string(prog.dirs_visited) + " carpetas · " +
+                                    std::to_string(prog.files_seen) + " archivos · " + format_size(prog.bytes_seen);
+            post([this, txt] {
+                if (B().get_treemap_open())
+                    B().set_treemap_status(S(txt));
+            });
+        });
+        post([this, gen, wr = std::move(wr)]() mutable {
+            if (tm_gen_.load() != gen || !B().get_treemap_open())
+                return;
+            tm_files_ = std::move(wr.files);
+            tm_total_bytes_ = wr.total_bytes;
+            tm_dirs_visited_ = wr.dirs_visited;
+            tm_partial_ = wr.cancelled || wr.truncated;
+            B().set_treemap_busy(false);
+            std::string status = std::to_string(wr.files.size()) + " archivos (" + format_size(wr.total_bytes) +
+                                 ") en " + std::to_string(wr.dirs_visited) + " carpetas";
+            if (tm_partial_)
+                status += " · " + std::string(wr.cancelled ? "escaneo parcial (cancelado)" : "parcial por límite");
+            B().set_treemap_status(S(status));
+            rebuild_treemap_view();
+        });
+    });
+}
+
+void Controller::rebuild_treemap_view()
+{
+    B().set_treemap_crumbs(S(tm_root_spec_ + (tm_focus_rel_.empty() ? std::string() : " / " + tm_focus_rel_)));
+    auto items = tree_children_for_prefix(tm_files_, tm_focus_rel_);
+    auto cells = squarify_layout(items, 0, 0, 1000, 560, 1100);
+
+    std::vector<TreeCellRow> rows;
+    rows.reserve(cells.size());
+    for (const auto &c : cells)
+        rows.push_back({ S(c.label), S(format_size(c.size)), c.x, c.y, c.w, c.h, c.shade, c.is_dir, S(c.rel_path) });
+    tm_cells_model_->set_vector(std::move(rows));
+
+    std::sort(items.begin(), items.end(), [](const TreeItem &a, const TreeItem &b) { return a.size > b.size; });
+    std::vector<TreeItemRow> top;
+    for (size_t i = 0; i < items.size() && i < 12; ++i)
+        top.push_back({ S(items[i].label), S(format_size(items[i].size)), S(items[i].rel_path), items[i].is_dir });
+    tm_top_model_->set_vector(std::move(top));
 }
 
 void Controller::start_folder_sizes(int side)
@@ -4387,6 +4491,35 @@ void Controller::bind_callbacks()
             cur(side).selected.insert(e.name);
         apply_selection(side);
     });
+    b.on_treemap_open_pane([this](int side) { open_treemap(side); });
+    b.on_treemap_close([this] {
+        if (tm_cancel_)
+            tm_cancel_->store(true);
+        B().set_treemap_open(false);
+        B().set_treemap_busy(false);
+    });
+    b.on_treemap_cancel([this] {
+        if (tm_cancel_)
+            tm_cancel_->store(true);
+    });
+    b.on_treemap_drill([this](slint::SharedString rel_s) {
+        tm_focus_rel_ = T(rel_s);
+        rebuild_treemap_view();
+    });
+    b.on_treemap_up([this] {
+        tm_focus_rel_ = parent_rel_path(tm_focus_rel_);
+        rebuild_treemap_view();
+    });
+    b.on_treemap_open_in_pane([this] {
+        const std::string spec = tm_focus_rel_.empty() ? tm_root_spec_ : join_path(tm_root_spec_, tm_focus_rel_);
+        if (tm_cancel_)
+            tm_cancel_->store(true);
+        B().set_treemap_open(false);
+        B().set_treemap_busy(false);
+        const size_t colon = spec.find(':');
+        const bool is_remote = colon != std::string::npos && colon > 1;
+        navigate(tm_side_, is_remote ? spec.substr(0, colon) : "", is_remote ? spec.substr(colon + 1) : spec);
+    });
     b.on_palette_show([this] { show_palette(); });
     b.on_palette_close([this] { B().set_palette_open(false); palette_query_.clear(); B().set_palette_query(S("")); });
     b.on_palette_query_changed([this](slint::SharedString q) { palette_query_ = T(q); refresh_palette_model(); });
@@ -4430,6 +4563,8 @@ void Controller::bind_callbacks()
             copy_link();
         } else if (action == "sizes") {
             start_folder_sizes(side);
+        } else if (action == "treemap") {
+            open_treemap(side);
         } else if (action == "props") {
             auto sel = selected_entries(side);
             if (sel.empty())
@@ -4940,6 +5075,8 @@ void Controller::start()
     b.set_right_tabs(right_tabs_model_);
     b.set_favorites(fav_model_);
     b.set_palette_items(palette_model_);
+    b.set_treemap_cells(tm_cells_model_);
+    b.set_treemap_top_items(tm_top_model_);
     b.set_left_files(cur(0).model);
     b.set_right_files(cur(1).model);
     b.set_remotes(remote_rows_);

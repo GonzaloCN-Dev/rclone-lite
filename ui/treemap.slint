@@ -1,0 +1,207 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Backend } from "backend.slint";
+import { Icon, IconBtn, Btn, Sep, Spinner } from "widgets.slint";
+
+export component TreemapDialog inherits Rectangle {
+    background: Theme.scrim;
+    TouchArea { }
+
+    FocusScope {
+        width: parent.width;
+        height: parent.height;
+        capture-key-pressed(event) => {
+            if event.text == Key.Escape {
+                Backend.treemap-close();
+                return EventResult.accept;
+            }
+            return EventResult.reject;
+        }
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(1240px, parent.width - 30px);
+            height: min(780px, parent.height - 30px);
+            background: Theme.surface;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: Theme.border;
+            clip: true;
+            drop-shadow-blur: 30px;
+            drop-shadow-color: #00000080;
+
+            VerticalLayout {
+                Rectangle {
+                    height: 50px;
+                    HorizontalLayout {
+                        padding-left: 18px;
+                        padding-right: 10px;
+                        spacing: 12px;
+                        Text {
+                            text: Backend.treemap-title;
+                            font-size: 15px;
+                            font-weight: 700;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        if Backend.treemap-busy: Btn {
+                            text: "Cancelar escaneo";
+                            kind: "ghost";
+                            compact: true;
+                            clicked => { Backend.treemap-cancel(); }
+                        }
+                        IconBtn {
+                            glyph: "\u{E711}";
+                            clicked => { Backend.treemap-close(); }
+                        }
+                    }
+                }
+                Sep { }
+                Rectangle {
+                    height: 40px;
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 12px;
+                        spacing: 8px;
+                        Text {
+                            text: Backend.treemap-crumbs;
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: Theme.accent;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+                        Btn { text: "Subir"; compact: true; kind: "ghost"; height: 28px; clicked => { Backend.treemap-up(); } }
+                        Btn { text: "Abrir en panel"; compact: true; kind: "primary"; height: 28px; clicked => { Backend.treemap-open-in-pane(); } }
+                    }
+                }
+                Rectangle {
+                    height: 24px;
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        Text {
+                            text: Backend.treemap-status;
+                            font-size: 11px;
+                            color: Theme.text-dim;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+                Sep { }
+
+                Rectangle {
+                    vertical-stretch: 1;
+                    HorizontalLayout {
+                        padding: 12px;
+                        spacing: 12px;
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            vertical-stretch: 1;
+                            background: Theme.surface2;
+                            border-radius: 8px;
+                            clip: true;
+
+                            for c in Backend.treemap-cells: cell_rect := Rectangle {
+                                x: parent.width * c.x / 1000;
+                                y: parent.height * c.y / 560;
+                                width: max(0px, parent.width * c.w / 1000 - 2px);
+                                height: max(0px, parent.height * c.h / 560 - 2px);
+                                background: c.is-dir ? Theme.accent.with-alpha(0.16 + 0.04 * (Math.mod(c.shade, 5))) : Theme.surface3.with-alpha(0.9);
+                                border-width: 1px;
+                                border-color: Theme.bg;
+                                border-radius: 3px;
+
+                                VerticalLayout {
+                                    padding-left: 7px;
+                                    padding-right: 6px;
+                                    padding-top: 5px;
+                                    spacing: 2px;
+                                    if cell_rect.width > 64px && cell_rect.height > 20px: Text {
+                                        text: c.label;
+                                        font-size: 12px;
+                                        font-weight: c.is-dir ? 700 : 500;
+                                        color: Theme.text;
+                                        overflow: elide;
+                                        wrap: word-wrap;
+                                    }
+                                    if cell_rect.width > 72px && cell_rect.height > 42px: Text {
+                                        text: c.detail;
+                                        font-size: 10px;
+                                        color: Theme.text-dim;
+                                        overflow: elide;
+                                    }
+                                }
+                                TouchArea {
+                                    mouse-cursor: c.is-dir ? MouseCursor.pointer : MouseCursor.default;
+                                    clicked => {
+                                        if c.is-dir {
+                                            Backend.treemap-drill(c.rel);
+                                        }
+                                    }
+                                }
+                            }
+
+                            if Backend.treemap-cells.length == 0: Text {
+                                text: Backend.treemap-busy ? "Analizando carpetas…" : "No hay archivos con tamaño en esta vista.";
+                                font-size: 13px;
+                                color: Theme.text-faint;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                width: parent.width;
+                            }
+                        }
+
+                        Rectangle {
+                            width: 270px;
+                            background: Theme.surface;
+                            VerticalLayout {
+                                spacing: 6px;
+                                Text {
+                                    text: "Mayores elementos (clic en carpeta entra)";
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: Theme.text-dim;
+                                    wrap: word-wrap;
+                                }
+                                ListView {
+                                    vertical-stretch: 1;
+                                    for item in Backend.treemap-top-items: Rectangle {
+                                        height: 42px;
+                                        border-radius: 6px;
+                                        background: ti-ta.has-hover && item.is-dir ? Theme.hover : transparent;
+                                        HorizontalLayout {
+                                            padding-left: 6px;
+                                            padding-right: 6px;
+                                            spacing: 8px;
+                                            Icon {
+                                                width: 18px;
+                                                glyph: item.is-dir ? "\u{E8B7}" : "\u{E8A5}";
+                                                color: item.is-dir ? Theme.folder : Theme.text-faint;
+                                            }
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                spacing: 2px;
+                                                Text { text: item.label; font-size: 12px; color: Theme.text; overflow: elide; }
+                                                Text { text: item.detail; font-size: 10px; color: Theme.text-dim; }
+                                            }
+                                        }
+                                        ti-ta := TouchArea {
+                                            enabled: item.is-dir;
+                                            clicked => { Backend.treemap-drill(item.rel); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

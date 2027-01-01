@@ -280,6 +280,14 @@ export component AppWindow inherits Window {
                     && !Backend.plan-open && !Backend.props-open {
                 Backend.palette-show();
                 EventResult.accept
+            } else if Backend.page == 0 && event.modifiers.control && (event.text == "t" || event.text == "T")
+                    && Backend.dialog == "" && !Backend.job-editing && !Backend.compare-open && !Backend.plan-open {
+                Backend.tab-new(Backend.active-side);
+                EventResult.accept
+            } else if Backend.page == 0 && event.modifiers.control && (event.text == "w" || event.text == "W")
+                    && Backend.dialog == "" && !Backend.job-editing && !Backend.compare-open && !Backend.plan-open {
+                Backend.tab-close(Backend.active-side, (Backend.active-side == 0 ? Backend.left-active-tab : Backend.right-active-tab));
+                EventResult.accept
             } else if Backend.page == 0 && Backend.dialog == "" && !Backend.job-editing && !Backend.compare-open
                     && !Backend.plan-open && !Backend.props-open && !Backend.explorer-text-input-focused {
                 if event.text == Key.F2 {
@@ -291,12 +299,6 @@ export component AppWindow inherits Window {
                     } else {
                         Backend.copy-selected(Backend.active-side == 0);
                     }
-                    EventResult.accept
-                } else if event.modifiers.control && (event.text == "t" || event.text == "T") {
-                    Backend.tab-new(Backend.active-side);
-                    EventResult.accept
-                } else if event.modifiers.control && (event.text == "w" || event.text == "W") {
-                    Backend.tab-close(Backend.active-side, (Backend.active-side == 0 ? Backend.left-active-tab : Backend.right-active-tab));
                     EventResult.accept
                 } else if event.modifiers.control && (event.text == "d" || event.text == "D") {
                     Backend.pane-favorite-toggle();
