@@ -175,7 +175,8 @@ public:
 
     // Runs exe_ args with --config and RCLONE_CONFIG_PASS applied; exposed for internal transfer helpers.
     ProcessResult run_cli(std::vector<std::string> args, const LineCallback &on_stdout = {},
-                          const LineCallback &on_stderr = {}, ProcessHandle *handle = nullptr) const;
+                          const LineCallback &on_stderr = {}, ProcessHandle *handle = nullptr,
+                          const RunProcessOptions &base_opts = {}) const;
 
     bool available() const { return !exe_.empty(); }
 
@@ -198,6 +199,8 @@ public:
 
     // `spec` is a full rclone path such as "gdrive:Photos" or "C:/Users".
     std::optional<std::vector<Entry>> list(const std::string &spec, std::string *error = nullptr) const;
+    std::optional<std::vector<Entry>> list_cancellable(const std::string &spec, ProcessHandle *handle,
+                                                       int timeout_ms, std::string *error = nullptr) const;
     OpResult mkdir(const std::string &spec) const;
     OpResult delete_file(const std::string &spec) const;
     OpResult purge(const std::string &spec) const;

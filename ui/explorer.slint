@@ -83,6 +83,9 @@ export component Pane inherits Rectangle {
     property <string> menu-title: "";
     property <string> menu-sub: "";
     callback menu-action(string);
+    in property <int> close-menus-token: 0;
+    changed active-tab => { root.menu-open = false; }
+    changed close-menus-token => { root.menu-open = false; }
 
     background: Theme.surface;
     border-radius: 10px;
@@ -191,7 +194,7 @@ export component Pane inherits Rectangle {
                 }
                 IconBtn {
                     glyph: "\u{E734}";
-                    clicked => { Backend.pane-favorite-toggle(); }
+                    clicked => { Backend.pane-favorite-toggle(root.side); }
                 }
                 IconBtn {
                     glyph: "\u{E72C}";
@@ -255,6 +258,7 @@ export component Pane inherits Rectangle {
                     placeholder: "Filtrar esta carpeta… (Enter: buscar en subcarpetas)";
                     edited(t) => { Backend.pane-filter-changed(root.side, t); }
                     accepted(t) => { Backend.pane-recursive-search(root.side, t); }
+                    changed has-focus => { Backend.filter-input-focused = self.has-focus; }
                 }
                 Btn {
                     compact: true;

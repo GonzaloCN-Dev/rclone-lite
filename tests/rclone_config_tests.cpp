@@ -90,6 +90,27 @@ void run_rclone_config_tests()
     custom_pacer.extra_flags = "--drive-pacer-min-sleep=50ms";
     test_require(!r.will_auto_tune("gdrive:src", "local:dst", custom_pacer),
                  "auto_tune is bypassed when user already sets --drive-pacer");
+    {
+        bool got_handle = false;
+        int got_timeout = 0;
+        Rclone lc;
+        lc.set_executable("rclone-test.exe");
+        lc.set_process_runner_for_tests([&](const std::string &, const std::vector<std::string> &args,
+                                             const LineCallback &, const LineCallback &,
+                                             ProcessHandle *h, const RunProcessOptions &opts) {
+            got_handle = (h != nullptr);
+            got_timeout = opts.timeout_ms;
+            ProcessResult res; res.started = true; res.exit_code = 0;
+            res.out = R"([{"Name":"f.txt","Size":123,"IsDir":false}])";
+            return res;
+        });
+        std::string err;
+        ProcessHandle ph;
+        auto entries = lc.list_cancellable("drive:dir", &ph, 30000, &err);
+        test_require(entries && entries->size() == 1 && (*entries)[0].size == 123 && got_handle && got_timeout == 30000,
+                     "list_cancellable forwards ProcessHandle and timeout_ms to run_process");
+    }
+
     r.set_auto_tune(false);
     test_require(!r.will_auto_tune("gdrive:src", "local:dst", tune_opt), "will_auto_tune respects disabled auto_tune");
 }

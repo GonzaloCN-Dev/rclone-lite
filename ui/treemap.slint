@@ -5,9 +5,10 @@ import { Icon, IconBtn, Btn, Sep, Spinner } from "widgets.slint";
 
 export component TreemapDialog inherits Rectangle {
     background: Theme.scrim;
+    init => { tm_scope.focus(); }
     TouchArea { }
 
-    FocusScope {
+    tm_scope := FocusScope {
         width: parent.width;
         height: parent.height;
         capture-key-pressed(event) => {

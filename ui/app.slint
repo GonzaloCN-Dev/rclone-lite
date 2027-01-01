@@ -201,7 +201,7 @@ component ExplorerPage inherits Rectangle {
                 padding-left: 14px;
                 padding-right: 14px;
                 spacing: 10px;
-                Pane {
+                left_pane := Pane {
                     side: 0;
                     active: Backend.active-side == 0;
                     remotes: Backend.remote-names;
@@ -219,9 +219,10 @@ component ExplorerPage inherits Rectangle {
                     sizes-busy: Backend.left-sizes-busy;
                     searching: Backend.left-searching;
                     search-banner: Backend.left-search-banner;
+                    close-menus-token: Backend.menu-close-token;
                     menu-action(a) => { Backend.context-action(0, a); }
                 }
-                Pane {
+                right_pane := Pane {
                     side: 1;
                     active: Backend.active-side == 1;
                     remotes: Backend.remote-names;
@@ -239,6 +240,7 @@ component ExplorerPage inherits Rectangle {
                     sizes-busy: Backend.right-sizes-busy;
                     searching: Backend.right-searching;
                     search-banner: Backend.right-search-banner;
+                    close-menus-token: Backend.menu-close-token;
                     menu-action(a) => { Backend.context-action(1, a); }
                 }
             }
@@ -273,24 +275,42 @@ export component AppWindow inherits Window {
     keyboard_scope := FocusScope {
         init => { self.focus(); }
         capture-key-pressed(event) => {
-            if Backend.palette-open || Backend.treemap-open {
-                EventResult.reject
+            if Backend.palette-open {
+                if event.text == Key.Escape {
+                    Backend.palette-close();
+                    EventResult.accept
+                } else {
+                    EventResult.reject
+                }
+            } else if Backend.treemap-open {
+                if event.text == Key.Escape {
+                    Backend.treemap-close();
+                    EventResult.accept
+                } else {
+                    EventResult.reject
+                }
             } else if event.modifiers.control && (event.text == "k" || event.text == "K")
                     && Backend.dialog == "" && !Backend.job-editing && !Backend.compare-open
                     && !Backend.plan-open && !Backend.props-open {
                 Backend.palette-show();
                 EventResult.accept
             } else if Backend.page == 0 && event.modifiers.control && (event.text == "t" || event.text == "T")
-                    && Backend.dialog == "" && !Backend.job-editing && !Backend.compare-open && !Backend.plan-open {
+                    && Backend.dialog == "" && !Backend.job-editing && !Backend.compare-open && !Backend.plan-open
+                    && !Backend.props-open && !Backend.explorer-text-input-focused && !Backend.filter-input-focused {
                 Backend.tab-new(Backend.active-side);
                 EventResult.accept
             } else if Backend.page == 0 && event.modifiers.control && (event.text == "w" || event.text == "W")
-                    && Backend.dialog == "" && !Backend.job-editing && !Backend.compare-open && !Backend.plan-open {
+                    && Backend.dialog == "" && !Backend.job-editing && !Backend.compare-open && !Backend.plan-open
+                    && !Backend.props-open && !Backend.explorer-text-input-focused && !Backend.filter-input-focused {
                 Backend.tab-close(Backend.active-side, (Backend.active-side == 0 ? Backend.left-active-tab : Backend.right-active-tab));
                 EventResult.accept
             } else if Backend.page == 0 && Backend.dialog == "" && !Backend.job-editing && !Backend.compare-open
-                    && !Backend.plan-open && !Backend.props-open && !Backend.explorer-text-input-focused {
-                if event.text == Key.F2 {
+                    && !Backend.plan-open && !Backend.props-open && !Backend.explorer-text-input-focused
+                    && !Backend.filter-input-focused {
+                if event.text == Key.Escape {
+                    Backend.menu-close-token += 1;
+                    EventResult.accept
+                } else if event.text == Key.F2 {
                     Backend.rename-selected();
                     EventResult.accept
                 } else if event.text == Key.F5 {
@@ -301,7 +321,7 @@ export component AppWindow inherits Window {
                     }
                     EventResult.accept
                 } else if event.modifiers.control && (event.text == "d" || event.text == "D") {
-                    Backend.pane-favorite-toggle();
+                    Backend.pane-favorite-toggle(Backend.active-side);
                     EventResult.accept
                 } else if event.text == Key.F6 {
                     Backend.move-selected(Backend.active-side == 0);

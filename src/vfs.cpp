@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <deque>
 #include <map>
 
@@ -563,6 +564,96 @@ std::string build_ps_rclone_command(const std::string &exe, const std::string &c
     if (!extra_args_ps.empty())
         out += " " + extra_args_ps;
     return out;
+}
+
+CommandTarget build_command_copy_target(const std::vector<Entry> &selected,
+                                        const std::string &src_dir, const std::string &dst_dir)
+{
+    CommandTarget t;
+    auto clean = [](std::string s) {
+        std::replace(s.begin(), s.end(), '\\', '/');
+        while (!s.empty() && s.back() == '/')
+            s.pop_back();
+        return s;
+    };
+    if (clean(src_dir).empty() || clean(dst_dir).empty() || clean(src_dir) == clean(dst_dir))
+        return t;
+    t.ok = true;
+    if (selected.size() == 1) {
+        t.verb = selected[0].is_dir ? "copy" : "copyto";
+        t.src = join_path(src_dir, selected[0].name);
+        t.dst = join_path(dst_dir, selected[0].name);
+    } else {
+        t.verb = "copy";
+        t.src = src_dir;
+        t.dst = dst_dir;
+    }
+    return t;
+}
+
+std::string resolve_rename_destination(const std::string &pane_root_spec,
+                                       const std::string &entry_rel_name,
+                                       const std::string &input_name)
+{
+    std::string in = input_name;
+    std::replace(in.begin(), in.end(), '\\', '/');
+    if (in.find('/') != std::string::npos)
+        return join_path(pane_root_spec, in);
+    const std::string rel_norm = [&]() {
+        std::string r = entry_rel_name;
+        std::replace(r.begin(), r.end(), '\\', '/');
+        return r;
+    }();
+    const size_t slash = rel_norm.find_last_of('/');
+    if (slash == std::string::npos)
+        return join_path(pane_root_spec, in);
+    const std::string parent = rel_norm.substr(0, slash);
+    return join_path(pane_root_spec, parent + "/" + in);
+}
+
+WalkLimiter::WalkLimiter(int m) : state_(std::make_shared<State>())
+{
+    state_->max = std::max(1, m);
+}
+
+WalkPermit::WalkPermit(const std::shared_ptr<WalkLimiter::State> &state, const std::atomic<bool> &cancel,
+                       int timeout_ms, const std::function<bool()> &abort_fn)
+    : state_(state)
+{
+    if (!state_)
+        return;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms < 0 ? 86400000 : timeout_ms);
+    std::unique_lock lk(state_->mu);
+    while (true) {
+        if (state_->in_use < state_->max) {
+            ++state_->in_use;
+            acquired_ = true;
+            return;
+        }
+        if (cancel.load() || (abort_fn && abort_fn()))
+            return;
+        if (std::chrono::steady_clock::now() >= deadline)
+            return;
+        state_->cv.wait_for(lk, std::chrono::milliseconds(25));
+    }
+}
+
+WalkPermit::~WalkPermit()
+{
+    if (acquired_ && state_) {
+        {
+            std::lock_guard lk(state_->mu);
+            if (state_->in_use > 0)
+                --state_->in_use;
+        }
+        state_->cv.notify_all();
+    }
+}
+
+std::shared_ptr<WalkLimiter::State> global_walk_limiter_state()
+{
+    static std::shared_ptr<WalkLimiter> limiter = std::make_shared<WalkLimiter>(3);
+    return limiter->state();
 }
 
 TabCollection::TabCollection()

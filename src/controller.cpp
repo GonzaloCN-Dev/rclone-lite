@@ -75,6 +75,14 @@ void spawn(F f)
     }).detach();
 }
 
+void stop_walk(const std::shared_ptr<std::atomic<bool>> &flag, const std::shared_ptr<ProcessHandle> &proc)
+{
+    if (flag)
+        flag->store(true);
+    if (proc)
+        proc->kill();
+}
+
 slint::SharedString S(const std::string &s)
 {
     return slint::SharedString(std::string_view(s));
@@ -194,11 +202,13 @@ struct PaneState {
     std::string search_banner;
     std::string last_search_query;
     std::shared_ptr<std::atomic<bool>> search_cancel;
+    std::shared_ptr<ProcessHandle> search_proc;
     int search_gen = 0;
     bool search_busy = false;
     bool sizes_busy = false;
     int size_gen = 0;
     std::shared_ptr<std::atomic<bool>> sizes_cancel;
+    std::shared_ptr<ProcessHandle> size_proc;
     std::shared_ptr<slint::VectorModel<FileRow>> model = std::make_shared<slint::VectorModel<FileRow>>();
 
     bool drives_view() const { return remote.empty() && path.empty(); }
@@ -319,6 +329,8 @@ private:
     void refresh_favorites_ui();
     void save_explorer_tabs() const;
     void apply_pane_filter(int side);
+    void refresh_specific_tab(int side, const std::string &tab_id, const std::string &invalidate_spec = "");
+    void toggle_favorite(int side);
     void start_folder_sizes(int side);
     void start_recursive_search(int side, const std::string &query);
     void show_palette();
@@ -453,6 +465,7 @@ private:
     int tm_side_ = 0;
     std::atomic<uint64_t> tm_gen_ { 0 };
     std::shared_ptr<std::atomic<bool>> tm_cancel_;
+    std::shared_ptr<ProcessHandle> tm_proc_;
     std::vector<Entry> tm_files_;
     int64_t tm_total_bytes_ = 0, tm_dirs_visited_ = 0;
     bool tm_partial_ = false;
@@ -879,12 +892,18 @@ void Controller::apply_remotes(std::vector<RemoteInfo> list)
                 p.path.clear();
                 p.entries.clear();
                 p.all_entries.clear();
+                p.loaded_once = false;
             }
         }
         sync_tab_active_ui(side);
         refresh_tab_bar(side);
+        if (cur(side).drives_view())
+            load(side, false);
     }
-}// ------------------------------------------------------------------ explorer
+    save_explorer_tabs();
+}
+
+// ------------------------------------------------------------------ explorer
 
 int Controller::remote_index_of(const std::string &remote) const
 {
@@ -988,19 +1007,25 @@ void Controller::apply_location(int side, const std::string &remote, const std::
 {
     auto &p = cur(side);
     if (p.sizes_busy) {
-        if (p.sizes_cancel)
-            p.sizes_cancel->store(true);
+        stop_walk(p.sizes_cancel, p.size_proc);
         if (side == 0) B().set_left_sizes_busy(false); else B().set_right_sizes_busy(false);
     }
-    if (p.sizes_cancel)
-        p.sizes_cancel->store(true);
-    if (p.search_cancel)
-        p.search_cancel->store(true);
+    stop_walk(p.sizes_cancel, p.size_proc);
+    stop_walk(p.search_cancel, p.search_proc);
     ++p.size_gen;
     ++p.search_gen;
     p.sizes_busy = false;
     p.search_busy = false;
     p.searching = false;
+    if (side == 0) {
+        B().set_left_searching(false);
+        B().set_left_search_banner(S(""));
+        B().set_left_filter_text(S(""));
+    } else {
+        B().set_right_searching(false);
+        B().set_right_search_banner(S(""));
+        B().set_right_filter_text(S(""));
+    }
     p.remote = remote;
     p.path = path;
     p.selected.clear();
@@ -1170,14 +1195,14 @@ void Controller::sync_tab_active_ui(int side)
 
 void Controller::switch_to_active_tab(int side)
 {
+    B().set_active_side(side);
     auto &p = cur(side);
     sync_tab_active_ui(side);
     refresh_tab_bar(side);
     save_explorer_tabs();
-    if (!p.loaded_once) {
-        p.loaded_once = true;
-        load(side, false);
-    }
+    // load() serves fresh TTL cache instantly from memory (0 network) and refreshes stale/invalidated views.
+    (void)p.loaded_once;
+    load(side, false);
 }
 
 void Controller::refresh_favorites_ui()
@@ -1218,13 +1243,21 @@ void Controller::start_recursive_search(int side, const std::string &query)
         toast("Abre una carpeta concreta para buscar en ella.", true);
         return;
     }
-    if (p.search_cancel)
-        p.search_cancel->store(true);
+    stop_walk(p.search_cancel, p.search_proc);
+
     auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
+    auto proc_handle = std::make_shared<ProcessHandle>();
     p.search_cancel = cancel_flag;
+    p.search_proc = proc_handle;
     const int sgen = ++p.search_gen;
     const std::string tab_id = p.id;
     const std::string spec = p.spec();
+
+    auto walk_rc = std::make_shared<Rclone>();
+    walk_rc->set_executable(rc_.executable());
+    walk_rc->set_config_path(rc_.config_path());
+    walk_rc->set_config_pass(rc_.config_pass());
+
     p.searching = true;
     p.search_busy = true;
     p.search_query = q;
@@ -1245,19 +1278,37 @@ void Controller::start_recursive_search(int side, const std::string &query)
         }
     }
 
-    spawn([this, side, tab_id, sgen, spec, q, cancel_flag] {
-        std::atomic<int64_t> last_ms { 0 };
-        ListDirFn list_fn = [this](const std::string &s, std::string &err) { return rc_.list(s, &err); };
+    spawn([this, side, tab_id, sgen, spec, q, cancel_flag, proc_handle, walk_rc] {
+        WalkPermit permit(global_walk_limiter_state(), *cancel_flag, 60000);
+        if (!permit.acquired()) {
+            post([this, side, tab_id, sgen] {
+                auto tp = find_tab(side, tab_id);
+                if (!tp || tp->search_gen != sgen)
+                    return;
+                tp->loading = false;
+                tp->search_busy = false;
+                if (tab_id == tab_cols_.active_id(side)) {
+                    if (side == 0) { B().set_left_loading(false); B().set_left_search_banner(S("Demasiados escaneos en curso; inténtalo en unos segundos.")); }
+                    else { B().set_right_loading(false); B().set_right_search_banner(S("Demasiados escaneos en curso; inténtalo en unos segundos.")); }
+                }
+            });
+            return;
+        }
+        ListDirFn list_fn = [walk_rc, proc_handle](const std::string &s, std::string &err) {
+            return walk_rc->list_cancellable(s, proc_handle.get(), 30000, &err);
+        };
+        auto last_ms = std::make_shared<std::atomic<int64_t>>(0);
         WalkResult wr = bfs_walk_files(spec, list_fn, [q](const std::string &n) { return name_matches_text(n, q); },
-                                       100000, cancel_flag.get(), [&](const WalkProgress &prog) {
+                                       100000, cancel_flag.get(), [this, side, tab_id, sgen, last_ms](const WalkProgress &prog) {
             const int64_t now = now_unix_ms();
-            if (now - last_ms.load() < 500)
+            if (now - last_ms->load() < 500)
                 return;
-            last_ms.store(now);
+            last_ms->store(now);
             const std::string banner = "Buscando en subcarpetas… " + std::to_string(prog.dirs_visited) +
                                        " carpetas · " + std::to_string(prog.files_seen) + " archivos revisados";
-            post([this, side, tab_id, banner] {
-                if (tab_id != tab_cols_.active_id(side))
+            post([this, side, tab_id, sgen, banner] {
+                auto tp = find_tab(side, tab_id);
+                if (!tp || tp->search_gen != sgen || !tp->search_busy || tab_id != tab_cols_.active_id(side))
                     return;
                 if (side == 0) B().set_left_search_banner(S(banner)); else B().set_right_search_banner(S(banner));
             });
@@ -1301,6 +1352,47 @@ void Controller::start_recursive_search(int side, const std::string &query)
             }
         });
     });
+}
+void Controller::refresh_specific_tab(int side, const std::string &tab_id, const std::string &invalidate_spec)
+{
+    if (!invalidate_spec.empty())
+        dir_cache_.invalidate_prefix(invalidate_spec);
+    auto tp = find_tab(side, tab_id);
+    if (!tp)
+        return;
+    dir_cache_.invalidate_prefix(tp->spec());
+    if (tp->id == tab_cols_.active_id(side)) {
+        tp->loaded_once = true;
+        load(side, true);
+    } else {
+        tp->loaded_once = false;
+    }
+}
+
+void Controller::toggle_favorite(int side)
+{
+    B().set_active_side(side);
+    auto &p = cur(side);
+    auto it = std::find_if(favorites_.begin(), favorites_.end(), [&](const FavoriteItem &f) {
+        return f.remote == p.remote && f.path == p.path;
+    });
+    if (it != favorites_.end()) {
+        favorites_.erase(it);
+        toast("Favorito eliminado.");
+    } else {
+        if (favorites_.size() >= 50) {
+            toast("Límite de 50 favoritos alcanzado.", true);
+            return;
+        }
+        FavoriteItem f;
+        f.remote = p.remote;
+        f.path = p.path;
+        f.label = short_tab_title(p.remote, p.path);
+        favorites_.push_back(f);
+        toast("Carpeta añadida a Favoritos.");
+    }
+    refresh_favorites_ui();
+    save_explorer_tabs();
 }
 
 void Controller::show_palette()
@@ -1416,15 +1508,7 @@ void Controller::run_palette_command(const std::string &id)
     } else if (id == "act.sizes") {
         start_folder_sizes(side);
     } else if (id == "act.fav") {
-        // Reuse the exact toggle callback logic inline.
-        auto &p = cur(side);
-        auto it = std::find_if(favorites_.begin(), favorites_.end(), [&](const FavoriteItem &f) {
-            return f.remote == p.remote && f.path == p.path;
-        });
-        if (it != favorites_.end()) favorites_.erase(it);
-        else if (favorites_.size() < 50) favorites_.push_back({ short_tab_title(p.remote, p.path), p.remote, p.path });
-        refresh_favorites_ui();
-        save_explorer_tabs();
+        toggle_favorite(side);
     } else if (id == "act.refresh") {
         dir_cache_.invalidate_prefix(cur(side).spec());
         load(side, true);
@@ -1468,8 +1552,7 @@ void Controller::open_treemap(int side)
         toast("Abre una carpeta o remoto para ver su mapa de ocupación.", true);
         return;
     }
-    if (tm_cancel_)
-        tm_cancel_->store(true);
+    stop_walk(tm_cancel_, tm_proc_);
     tm_side_ = side;
     tm_root_spec_ = p.spec();
     tm_focus_rel_.clear();
@@ -1487,27 +1570,49 @@ void Controller::start_treemap_scan()
 {
     if (tm_cancel_)
         tm_cancel_->store(true);
+    if (tm_proc_)
+        tm_proc_->kill();
     auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
+    auto proc_handle = std::make_shared<ProcessHandle>();
     tm_cancel_ = cancel_flag;
+    tm_proc_ = proc_handle;
     const uint64_t gen = ++tm_gen_;
     const std::string root_spec = tm_root_spec_;
     B().set_treemap_busy(true);
     B().set_treemap_status(S("Explorando carpetas por niveles…"));
 
-    spawn([this, root_spec, gen, cancel_flag] {
+    auto walk_rc = std::make_shared<Rclone>();
+    walk_rc->set_executable(rc_.executable());
+    walk_rc->set_config_path(rc_.config_path());
+    walk_rc->set_config_pass(rc_.config_pass());
+
+    spawn([this, root_spec, gen, cancel_flag, proc_handle, walk_rc] {
+        WalkPermit permit(global_walk_limiter_state(), *cancel_flag, 60000);
+        if (!permit.acquired()) {
+            post([this, gen] {
+                if (tm_gen_.load() != gen || !B().get_treemap_open())
+                    return;
+                B().set_treemap_busy(false);
+                B().set_treemap_status(S("Demasiados escaneos simultáneos; inténtalo de nuevo en unos segundos."));
+            });
+            return;
+        }
+        ListDirFn list_fn = [walk_rc, proc_handle](const std::string &s, std::string &err) {
+            return walk_rc->list_cancellable(s, proc_handle.get(), 30000, &err);
+        };
         auto last_ms = std::make_shared<std::atomic<int64_t>>(0);
-        ListDirFn list_fn = [this](const std::string &s, std::string &err) { return rc_.list(s, &err); };
         WalkResult wr = bfs_walk_files(root_spec, list_fn, [](const std::string &) { return true; },
-                                       200000, cancel_flag.get(), [this, gen, last_ms](const WalkProgress &prog) mutable {
+                                       200000, cancel_flag.get(), [this, gen, last_ms](const WalkProgress &prog) {
             const int64_t now = now_unix_ms();
             if (now - last_ms->load() < 500 || tm_gen_.load() != gen)
                 return;
             last_ms->store(now);
             const std::string txt = "Explorando… " + std::to_string(prog.dirs_visited) + " carpetas · " +
                                     std::to_string(prog.files_seen) + " archivos · " + format_size(prog.bytes_seen);
-            post([this, txt] {
-                if (B().get_treemap_open())
-                    B().set_treemap_status(S(txt));
+            post([this, gen, txt] {
+                if (tm_gen_.load() != gen || !B().get_treemap_open() || !B().get_treemap_busy())
+                    return;
+                B().set_treemap_status(S(txt));
             });
         });
         post([this, gen, wr = std::move(wr)]() mutable {
@@ -1555,33 +1660,54 @@ void Controller::start_folder_sizes(int side)
         return;
     }
     if (p.sizes_busy) {
-        if (p.sizes_cancel)
-            p.sizes_cancel->store(true);
+        stop_walk(p.sizes_cancel, p.size_proc);
         return;
     }
     auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
+    auto proc_handle = std::make_shared<ProcessHandle>();
     p.sizes_cancel = cancel_flag;
+    p.size_proc = proc_handle;
     const int sgen = ++p.size_gen;
     const std::string tab_id = p.id;
     const std::string spec = p.spec();
     p.sizes_busy = true;
     if (side == 0) B().set_left_sizes_busy(true); else B().set_right_sizes_busy(true);
 
-    spawn([this, side, tab_id, sgen, spec, cancel_flag] {
-        std::atomic<int64_t> last_post_ms { 0 };
-        auto list_fn = [this](const std::string &s, std::string &err) {
-            return rc_.list(s, &err);
+    auto walk_rc = std::make_shared<Rclone>();
+    walk_rc->set_executable(rc_.executable());
+    walk_rc->set_config_path(rc_.config_path());
+    walk_rc->set_config_pass(rc_.config_pass());
+
+    spawn([this, side, tab_id, sgen, spec, cancel_flag, proc_handle, walk_rc] {
+        WalkPermit permit(global_walk_limiter_state(), *cancel_flag, 60000);
+        if (!permit.acquired()) {
+            post([this, side, tab_id, sgen] {
+                auto tp = find_tab(side, tab_id);
+                if (!tp || tp->size_gen != sgen)
+                    return;
+                tp->sizes_busy = false;
+                if (tab_id == tab_cols_.active_id(side)) {
+                    if (side == 0) B().set_left_sizes_busy(false); else B().set_right_sizes_busy(false);
+                    toast("Hay demasiados escaneos en curso; inténtalo en unos segundos.", true);
+                }
+            });
+            return;
+        }
+        ListDirFn list_fn = [walk_rc, proc_handle](const std::string &s, std::string &err) {
+            return walk_rc->list_cancellable(s, proc_handle.get(), 30000, &err);
         };
+        auto last_ms = std::make_shared<std::atomic<int64_t>>(0);
         WalkResult wr = bfs_walk_files(spec, list_fn, [](const std::string &) { return true; },
-                                       200000, cancel_flag.get(), [&](const WalkProgress &prog) {
+                                       200000, cancel_flag.get(), [this, side, tab_id, sgen, last_ms](const WalkProgress &prog) {
             const int64_t now = now_unix_ms();
-            if (now - last_post_ms.load() < 600)
+            if (now - last_ms->load() < 600)
                 return;
-            last_post_ms.store(now);
+            last_ms->store(now);
             const std::string txt = "Calculando tamaños… " + std::to_string(prog.dirs_visited) + " carpetas, " +
                                     std::to_string(prog.files_seen) + " archivos (" + format_size(prog.bytes_seen) + ")";
-            post([this, side, tab_id, txt] {
-                if (tab_id != tab_cols_.active_id(side))
+            post([this, side, tab_id, sgen, txt] {
+                auto tp = find_tab(side, tab_id);
+                if (!tp || tp->size_gen != sgen || !tp->sizes_busy || tab_id != tab_cols_.active_id(side))
                     return;
                 if (side == 0) B().set_left_summary(S(txt)); else B().set_right_summary(S(txt));
             });
@@ -1591,11 +1717,16 @@ void Controller::start_folder_sizes(int side)
             if (!tp || tp->size_gen != sgen)
                 return;
             tp->sizes_busy = false;
-            for (const auto &[k, v] : wr.top_dir_bytes)
-                tp->dir_sizes[k] = v;
+            const bool complete = !wr.cancelled && !wr.truncated;
+            if (complete)
+                for (auto it = wr.top_dir_bytes.begin(); it != wr.top_dir_bytes.end(); ++it)
+                    tp->dir_sizes[it->first] = it->second;
             rebuild_tab_model(side, *tp);
             if (tab_id == tab_cols_.active_id(side)) {
                 if (side == 0) B().set_left_sizes_busy(false); else B().set_right_sizes_busy(false);
+                if (!complete)
+                    toast(wr.cancelled ? "Cálculo de tamaños cancelado: no se muestran tamaños parciales."
+                                       : "Límite de archivos alcanzado: tamaños parciales descartados.", true);
             }
         });
     });
@@ -1922,11 +2053,13 @@ void Controller::transfer_selected(bool to_right, bool move)
     t->mode = move ? "move" : "copy";
     t->title = std::string(move ? "Mover " : "Copiar ") + (sel.size() == 1 ? sel[0].name : std::to_string(sel.size()) + " elementos");
     t->route = P.spec() + "  →  " + D.spec();
-    start_task(t, std::move(steps), [this, from, to, move](bool ok, bool, const std::string &) {
+    const std::string from_tab_id = P.id, to_tab_id = D.id;
+    start_task(t, std::move(steps), [this, from, from_tab_id, to, to_tab_id, move](bool ok, bool, const std::string &) {
         (void)ok;
-        refresh_pane(to);
+        dir_cache_.clear();
+        refresh_specific_tab(to, to_tab_id);
         if (move)
-            refresh_pane(from);
+            refresh_specific_tab(from, from_tab_id);
     });
 }
 
@@ -1943,12 +2076,17 @@ void Controller::delete_selected()
         toast("No se pueden eliminar unidades.", true);
         return;
     }
-    auto run = [this, side, sel]() {
-        auto &P = cur(side);
-        std::string base = P.spec();
-        cur(side).loading = true;
-        if (side == 0) B().set_left_loading(true); else B().set_right_loading(true);
-        spawn([this, side, sel, base] {
+    const std::string del_tab_id = P.id;
+    const std::string del_base = P.spec();
+    auto run = [this, side, sel, del_tab_id, del_base]() {
+        if (auto tp = find_tab(side, del_tab_id)) {
+            tp->loading = true;
+            if (del_tab_id == tab_cols_.active_id(side)) {
+                if (side == 0) B().set_left_loading(true); else B().set_right_loading(true);
+            }
+        }
+        const std::string base = del_base;
+        spawn([this, side, sel, base, del_tab_id] {
             std::string errors;
             int ok = 0;
             int64_t files = 0, bytes = 0;
@@ -1967,7 +2105,7 @@ void Controller::delete_selected()
                     errors += e.name + ": " + r.message;
                 }
             }
-            post([this, side, ok, errors, base, files, bytes] {
+            post([this, side, tab_id = del_tab_id, ok, errors, base, files, bytes] {
                 record_op("delete", "Eliminar " + std::to_string(ok) + " elementos", base, "", errors.empty(),
                           errors, files, bytes);
                 add_log(errors.empty() ? "info" : "error",
@@ -1976,7 +2114,11 @@ void Controller::delete_selected()
                     toast("Se eliminaron " + std::to_string(ok) + " elementos.");
                 else
                     toast(errors.substr(0, 700), true);
-                refresh_pane(side);
+                if (auto tp = find_tab(side, tab_id)) {
+                    tp->selected.clear();
+                    tp->loading = false;
+                }
+                refresh_specific_tab(side, tab_id, base);
             });
         });
     };
@@ -1996,15 +2138,23 @@ void Controller::new_folder()
         toast("Abre una unidad o remoto para crear carpetas.", true);
         return;
     }
-    ask("Carpeta nueva", "Se creará en " + cur(side).spec(), "Nombre de la carpeta", "", "Crear",
-        [this, side](const std::string &name) {
-            std::string spec = entry_join(cur(side), name);
-            spawn([this, side, spec] {
+    const std::string tab_id = cur(side).id;
+    const std::string base_spec = cur(side).spec();
+    ask("Carpeta nueva", "Se creará en " + base_spec, "Nombre de la carpeta", "", "Crear",
+        [this, side, tab_id, base_spec](const std::string &raw_name) {
+            const std::string name = trim(raw_name);
+            if (name.empty() || name.find('/') != std::string::npos || name.find('\\') != std::string::npos ||
+                name.find("..") != std::string::npos || !valid_path_spec(name)) {
+                toast("Nombre de carpeta no válido (usa un nombre simple sin barras ni «..»).", true);
+                return;
+            }
+            std::string spec = join_path(base_spec, name);
+            spawn([this, side, tab_id, spec, base_spec] {
                 OpResult r = rc_.mkdir(spec);
-                post([this, side, r] {
+                post([this, side, tab_id, spec, base_spec, r] {
                     if (!r.ok)
                         toast(r.message, true);
-                    refresh_pane(side);
+                    refresh_specific_tab(side, tab_id, base_spec);
                 });
             });
         });
@@ -2022,19 +2172,35 @@ void Controller::rename_selected()
         return;
     std::string old = sel[0].name;
     bool is_dir = sel[0].is_dir;
-    ask("Renombrar", "Nuevo nombre para «" + old + "»", "Nombre", old, "Renombrar",
-        [this, side, old, is_dir](const std::string &name) {
-            if (name == old)
+    std::string base_name = old;
+    std::replace(base_name.begin(), base_name.end(), '\\', '/');
+    const size_t slash_pos = base_name.find_last_of('/');
+    if (slash_pos != std::string::npos)
+        base_name = base_name.substr(slash_pos + 1);
+    const std::string tab_id = cur(side).id;
+    const std::string pane_root = cur(side).spec();
+    ask("Renombrar", "Nuevo nombre para «" + base_name + "»", "Nombre (se mantiene en la misma carpeta)", base_name, "Renombrar",
+        [this, side, tab_id, pane_root, old, base_name, is_dir](const std::string &raw_name) {
+            const std::string name = trim(raw_name);
+            if (name == base_name)
                 return;
-            std::string from = entry_join(cur(side), old);
-            std::string to = entry_join(cur(side), name);
-            spawn([this, side, from, to, is_dir] {
+            if (name.empty() || name.find("..") != std::string::npos || name.find_first_of("\r\n") != std::string::npos) {
+                toast("Nombre no válido.", true);
+                return;
+            }
+            std::string from = join_path(pane_root, old);
+            std::string to = resolve_rename_destination(pane_root, old, name);
+            const std::string parent_spec = parent_path(from);
+            spawn([this, side, tab_id, from, to, parent_spec, is_dir] {
                 OpResult r = rc_.rename(from, to, is_dir);
-                post([this, side, r] {
+                post([this, side, tab_id, parent_spec, r] {
                     if (!r.ok)
                         toast(r.message, true);
-                    cur(side).selected.clear();
-                    refresh_pane(side);
+                    if (auto tp = find_tab(side, tab_id)) {
+                        tp->selected.clear();
+                        rebuild_tab_model(side, *tp);
+                    }
+                    refresh_specific_tab(side, tab_id, parent_spec);
                 });
             });
         });
@@ -4437,39 +4603,14 @@ void Controller::bind_callbacks()
         const std::string id = tab_cols_.id_at(side, index);
         if (auto ps = find_tab(side, id)) {
             ++ps->gen;
-            if (ps->sizes_cancel)
-                ps->sizes_cancel->store(true);
-            if (ps->search_cancel)
-                ps->search_cancel->store(true);
+            stop_walk(ps->sizes_cancel, ps->size_proc);
+            stop_walk(ps->search_cancel, ps->search_proc);
         }
         tab_cols_.remove_tab(side, id);
         tab_map_.erase(id);
         switch_to_active_tab(side);
     });
-    b.on_pane_favorite_toggle([this] {
-        const int side = B().get_active_side();
-        auto &p = cur(side);
-        auto it = std::find_if(favorites_.begin(), favorites_.end(), [&](const FavoriteItem &f) {
-            return f.remote == p.remote && f.path == p.path;
-        });
-        if (it != favorites_.end()) {
-            favorites_.erase(it);
-            toast("Favorito eliminado.");
-        } else {
-            if (favorites_.size() >= 50) {
-                toast("Límite de 50 favoritos alcanzado.", true);
-                return;
-            }
-            FavoriteItem f;
-            f.remote = p.remote;
-            f.path = p.path;
-            f.label = short_tab_title(p.remote, p.path);
-            favorites_.push_back(f);
-            toast("Carpeta añadida a Favoritos.");
-        }
-        refresh_favorites_ui();
-        save_explorer_tabs();
-    });
+    b.on_pane_favorite_toggle([this](int side) { toggle_favorite(side); });
     b.on_fav_open([this](int index) {
         if (index < 0 || index >= static_cast<int>(favorites_.size()))
             return;
@@ -4493,14 +4634,12 @@ void Controller::bind_callbacks()
     });
     b.on_treemap_open_pane([this](int side) { open_treemap(side); });
     b.on_treemap_close([this] {
-        if (tm_cancel_)
-            tm_cancel_->store(true);
+        stop_walk(tm_cancel_, tm_proc_);
         B().set_treemap_open(false);
         B().set_treemap_busy(false);
     });
     b.on_treemap_cancel([this] {
-        if (tm_cancel_)
-            tm_cancel_->store(true);
+        stop_walk(tm_cancel_, tm_proc_);
     });
     b.on_treemap_drill([this](slint::SharedString rel_s) {
         tm_focus_rel_ = T(rel_s);
@@ -4512,8 +4651,7 @@ void Controller::bind_callbacks()
     });
     b.on_treemap_open_in_pane([this] {
         const std::string spec = tm_focus_rel_.empty() ? tm_root_spec_ : join_path(tm_root_spec_, tm_focus_rel_);
-        if (tm_cancel_)
-            tm_cancel_->store(true);
+        stop_walk(tm_cancel_, tm_proc_);
         B().set_treemap_open(false);
         B().set_treemap_busy(false);
         const size_t colon = spec.find(':');
@@ -4606,12 +4744,21 @@ void Controller::bind_callbacks()
                     return;
                 }
                 const auto sel = selected_entries(side);
-                const std::string src = sel.size() == 1 ? entry_join(p, sel.front().name) : p.spec();
+                const CommandTarget target = build_command_copy_target(sel, p.spec(), D.spec());
+                if (!target.ok || D.drives_view()) {
+                    toast("Abre una carpeta de destino válida en el otro panel para generar ese comando.", true);
+                    return;
+                }
                 const std::string cmd = build_ps_rclone_command(exe, store_.settings.rclone_config_path,
-                                                               "copy", src, D.spec(), action == "cmd_dry");
+                                                               target.verb, target.src, target.dst,
+                                                               action == "cmd_dry");
                 plat::set_clipboard(cmd);
-                toast(sel.size() == 1 ? "Comando rclone copiado (pégalo en PowerShell)."
-                                      : "Varios elementos seleccionados: comando de copia de la carpeta copiado.");
+                if (sel.size() == 1)
+                    toast("Comando rclone copiado (misma ruta de destino que «Copiar»; pégalo en PowerShell).");
+                else if (sel.empty())
+                    toast("Sin selección: comando para copiar toda la carpeta actual copiado.");
+                else
+                    toast("Varios elementos: comando de copia de la carpeta actual copiado.");
             }
         }
     });
@@ -4646,6 +4793,7 @@ void Controller::bind_callbacks()
     b.on_pane_filter_changed([this](int side, slint::SharedString text) {
         auto &p = cur(side);
         p.filter_text = T(text);
+        if (side == 0) B().set_left_filter_text(text); else B().set_right_filter_text(text);
         apply_pane_filter(side);
     });
     b.on_pane_calc_sizes([this](int side) { start_folder_sizes(side); });
@@ -4654,8 +4802,7 @@ void Controller::bind_callbacks()
     });
     b.on_pane_exit_search([this](int side) {
         auto &p = cur(side);
-        if (p.search_cancel)
-            p.search_cancel->store(true);
+        stop_walk(p.search_cancel, p.search_proc);
         ++p.search_gen;
         p.searching = false;
         p.search_busy = false;
@@ -4667,13 +4814,11 @@ void Controller::bind_callbacks()
     });
     b.on_pane_cancel_search([this](int side) {
         auto &p = cur(side);
-        if (p.search_cancel)
-            p.search_cancel->store(true);
+        stop_walk(p.search_cancel, p.search_proc);
     });
     b.on_pane_cancel_sizes([this](int side) {
         auto &p = cur(side);
-        if (p.sizes_cancel)
-            p.sizes_cancel->store(true);
+        stop_walk(p.sizes_cancel, p.size_proc);
     });
     b.on_pane_browse([this](int side) {
         auto &p = cur(side);
@@ -5150,6 +5295,11 @@ void Controller::start()
 void Controller::shutdown()
 {
     save_explorer_tabs();
+    for (auto &[id, ps] : tab_map_) {
+        stop_walk(ps->search_cancel, ps->search_proc);
+        stop_walk(ps->sizes_cancel, ps->size_proc);
+    }
+    stop_walk(tm_cancel_, tm_proc_);
     for (auto &t : tasks_)
         t->handle.kill();
     daemon_.stop();

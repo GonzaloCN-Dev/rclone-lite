@@ -499,7 +499,15 @@ OpResult Rclone::reconnect_remote(const std::string &name, ProcessHandle *handle
 
 std::optional<std::vector<Entry>> Rclone::list(const std::string &spec, std::string *error) const
 {
-    auto r = run_cli({ "lsjson", "--no-mimetype", spec });
+    return list_cancellable(spec, nullptr, 0, error);
+}
+
+std::optional<std::vector<Entry>> Rclone::list_cancellable(const std::string &spec, ProcessHandle *handle,
+                                                           int timeout_ms, std::string *error) const
+{
+    RunProcessOptions base;
+    base.timeout_ms = timeout_ms;
+    auto r = run_cli({ "lsjson", "--no-mimetype", spec }, {}, {}, handle, base);
     auto j = json::parse(r.out, nullptr, false);
     // rclone may exit non-zero on a few unreadable entries yet still list the rest.
     if (!j.is_array() || (r.exit_code != 0 && j.empty())) {
@@ -851,15 +859,23 @@ bool Rclone::will_auto_tune(const std::string &src, const std::string &dst, cons
 }
 
 ProcessResult Rclone::run_cli(std::vector<std::string> args, const LineCallback &on_stdout,
-                              const LineCallback &on_stderr, ProcessHandle *handle) const
+                              const LineCallback &on_stderr, ProcessHandle *handle,
+                              const RunProcessOptions &base_opts) const
 {
-    RunProcessOptions opts;
+    RunProcessOptions opts = base_opts;
     {
         std::lock_guard<std::mutex> lk(cfg_mu_);
         if (!config_path_.empty())
             args.push_back("--config=" + config_path_);
-        if (!config_pass_.empty())
+        if (!config_pass_.empty()) {
+            for (auto it = opts.env_overrides.begin(); it != opts.env_overrides.end();) {
+                if (_wcsicmp(it->first.c_str(), L"RCLONE_CONFIG_PASS") == 0)
+                    it = opts.env_overrides.erase(it);
+                else
+                    ++it;
+            }
             opts.env_overrides.push_back({ L"RCLONE_CONFIG_PASS", utf8_to_wide(config_pass_) });
+        }
     }
     if (test_runner_)
         return test_runner_(exe_, args, on_stdout, on_stderr, handle, opts);

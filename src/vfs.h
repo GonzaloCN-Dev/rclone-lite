@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -111,6 +112,49 @@ std::string build_ps_rclone_command(const std::string &exe, const std::string &c
                                     const std::string &verb, const std::string &src,
                                     const std::string &dst, bool dry_run = false,
                                     const std::string &extra_args_ps = "");
+
+struct CommandTarget {
+    bool ok = false;
+    std::string verb, src, dst;
+};
+
+CommandTarget build_command_copy_target(const std::vector<Entry> &selected,
+                                        const std::string &src_dir, const std::string &dst_dir);
+
+std::string resolve_rename_destination(const std::string &pane_root_spec,
+                                       const std::string &entry_rel_name,
+                                       const std::string &input_name);
+
+// Process-wide cap on concurrent BFS walkers. Permit holds shared state so lifetime is always safe.
+class WalkLimiter {
+public:
+    struct State {
+        std::mutex mu;
+        std::condition_variable cv;
+        int max = 3;
+        int in_use = 0;
+    };
+    explicit WalkLimiter(int max_concurrent);
+    std::shared_ptr<State> state() const { return state_; }
+private:
+    std::shared_ptr<State> state_;
+};
+
+class WalkPermit {
+public:
+    // Waits up to timeout_ms for a slot, checking cancel flag (or external abort). acquired()==true iff slot held.
+    WalkPermit(const std::shared_ptr<WalkLimiter::State> &state, const std::atomic<bool> &cancel,
+               int timeout_ms, const std::function<bool()> &abort_fn = {});
+    ~WalkPermit();
+    bool acquired() const { return acquired_; }
+    WalkPermit(const WalkPermit &) = delete;
+    WalkPermit &operator=(const WalkPermit &) = delete;
+private:
+    std::shared_ptr<WalkLimiter::State> state_;
+    bool acquired_ = false;
+};
+
+std::shared_ptr<WalkLimiter::State> global_walk_limiter_state();
 
 class TabCollection {
 public:

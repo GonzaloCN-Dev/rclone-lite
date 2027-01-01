@@ -53,12 +53,13 @@ export global Backend {
     callback tab-close(int, int);
 
     in property <[string]> favorites;
-    callback pane-favorite-toggle();
+    callback pane-favorite-toggle(int);
     callback fav-open(int);
     callback fav-remove(int);
 
     in-out property <string> left-filter-text;
     in-out property <string> right-filter-text;
+    in-out property <bool> filter-input-focused: false;
     callback pane-filter-changed(int, string);
     in property <bool> left-searching: false;
     in property <bool> right-searching: false;
@@ -73,6 +74,7 @@ export global Backend {
     callback pane-cancel-sizes(int);
     callback pane-context-select(int, int);
     callback context-action(int, string);
+    in property <int> menu-close-token: 0;
 
     in property <bool> props-open: false;
     in property <string> props-name: "";

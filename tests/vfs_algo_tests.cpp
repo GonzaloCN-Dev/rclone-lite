@@ -5,6 +5,7 @@
 #include <map>
 #include <set>
 #include <cmath>
+#include <thread>
 
 void run_vfs_algo_tests()
 {
@@ -156,4 +157,64 @@ void run_vfs_algo_tests()
                      ps.find("'--config' 'D:\\mi conf\\rclone.conf'") != std::string::npos &&
                      ps.find("--dry-run") != std::string::npos,
                  "build_ps_rclone_command formats safe PowerShell command with quoted config and dry-run");
+
+    // Important 3: command copy target matches GUI semantics (folder inside dest, file via copyto).
+    {
+        std::vector<Entry> one_dir = { { "Fotos", 0, "", true } };
+        auto t1 = build_command_copy_target(one_dir, "C:/Orig", "C:/Dest");
+        test_require(t1.ok && t1.verb == "copy" && t1.src == "C:/Orig/Fotos" && t1.dst == "C:/Dest/Fotos",
+                     "copy command for selected folder targets D/Fotos so rclone copy creates folder inside dest");
+
+        std::vector<Entry> one_file = { { "a.txt", 12, "", false } };
+        auto t2 = build_command_copy_target(one_file, "C:/Orig", "C:/Dest");
+        test_require(t2.ok && t2.verb == "copyto" && t2.src == "C:/Orig/a.txt" && t2.dst == "C:/Dest/a.txt",
+                     "copy command for single file uses copyto to exact destination file path like GUI");
+
+        std::vector<Entry> two = { { "a.txt", 1, "", false }, { "sub", 0, "", true } };
+        auto t3 = build_command_copy_target(two, "C:/Orig", "C:/Dest");
+        test_require(t3.ok && t3.verb == "copy" && t3.src == "C:/Orig" && t3.dst == "C:/Dest",
+                     "multi-selection command copies folder contents like GUI multi-item step");
+
+        auto bad = build_command_copy_target(one_file, "C:/Orig", "C:/Orig");
+        test_require(!bad.ok, "command target rejects identical source and destination folders");
+    }
+
+    // Minor 2: rename from recursive search results stays inside original subfolder for plain filename.
+    test_require(resolve_rename_destination("gdrive:root", "sub/a.txt", "b.txt") == "gdrive:root/sub/b.txt" &&
+                     resolve_rename_destination("gdrive:root", "a.txt", "b.txt") == "gdrive:root/b.txt" &&
+                     resolve_rename_destination("C:/local", "dir/sub/a.txt", "nuevo.txt") == "C:/local/dir/sub/nuevo.txt",
+                 "resolve_rename_destination keeps plain filename next to original relative entry");
+
+    // WalkLimiter cap, timeout, cancellation and RAII release.
+    {
+        auto limiter = std::make_shared<WalkLimiter>(2);
+        std::atomic<bool> no_cancel{ false };
+        {
+            WalkPermit p1(limiter->state(), no_cancel, 100);
+            WalkPermit p2(limiter->state(), no_cancel, 100);
+            test_require(p1.acquired() && p2.acquired(), "first two walk permits acquired");
+            WalkPermit p3_timeout(limiter->state(), no_cancel, 80);
+            test_require(!p3_timeout.acquired(), "third walk permit times out while 2 slots busy");
+            std::atomic<bool> third_cancel{ false };
+            std::thread canceller([&] { std::this_thread::sleep_for(std::chrono::milliseconds(40)); third_cancel.store(true); });
+            WalkPermit p3_cancel(limiter->state(), third_cancel, 5000);
+            canceller.join();
+            test_require(!p3_cancel.acquired(), "walk permit waiting on full limiter aborts promptly on cancel flag");
+        } // p1 and p2 release via RAII here
+        WalkPermit after(limiter->state(), no_cancel, 500);
+        test_require(after.acquired(), "walk permits are released on RAII scope exit");
+    }
+
+    // Treemap edge cases: 1 item, max_cells=1, tiny mixed with large.
+    {
+        auto one = squarify_layout({ { "solo", "solo", 42, false } }, 10, 20, 300, 200);
+        test_require(one.size() == 1 && one[0].w * one[0].h > 59000, "single item fills container area");
+        auto mc1 = squarify_layout({ { "a", "a", 10, false }, { "b", "b", 20, false } }, 0, 0, 100, 100, 1);
+        test_require(mc1.size() == 1 && mc1[0].size == 30 && mc1[0].label.find("Otros") != std::string::npos,
+                     "max_cells=1 groups everything into a single Otros cell");
+    }
+
+    // More quote_ps_arg adversarial strings.
+    test_require(quote_ps_arg("a\"b&c;d`$e:path") == "'a\"b&c;d`$e:path'",
+                 "quote_ps_arg leaves double quotes, ampersand, semicolon, backtick and $ inert inside single quotes");
 }
