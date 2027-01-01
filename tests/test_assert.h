@@ -22,3 +22,5 @@ void run_daemon_tests();
 void run_queue_tests();
 void run_config_crypto_tests();
 void run_rclone_manager_tests();
+void run_vfs_cache_tests();
+void run_vfs_algo_tests();

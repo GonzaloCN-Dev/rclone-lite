@@ -49,6 +49,8 @@ add_executable(RcloneLite WIN32
     src/queue.cpp
     src/config_crypto.cpp
     src/rclone_manager.cpp
+    src/vfs.cpp
+    src/explorer_store.cpp
     resources/app.rc
 )
 
@@ -83,6 +85,10 @@ if(BUILD_TESTING)
         tests/queue_tests.cpp
         tests/config_crypto_tests.cpp
         tests/rclone_manager_tests.cpp
+        tests/vfs_cache_tests.cpp
+        tests/vfs_algo_tests.cpp
+        src/vfs.cpp
+        src/explorer_store.cpp
         src/daemon.cpp
         src/queue.cpp
         src/config_crypto.cpp
