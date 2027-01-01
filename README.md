@@ -36,6 +36,7 @@ Rclone Lite es una interfaz gráfica en español para [rclone](https://rclone.or
 | **Trabajos** | Copiar, sincronizar o mover; vista previa obligatoria antes de aplicar una sincronización; varios destinos 1:N; filtros; programación con la próxima ejecución visible y opción de ejecutarlos aunque la app esté cerrada; importar y exportar JSON con revisión y sanitización. |
 | **Remotos** | Administrar remotos y configurarlos con el asistente de rclone para Drive, OneDrive, Dropbox, S3, SFTP, WebDAV, MEGA y más; credenciales propias de Google Drive incluidas. |
 | **Montajes** | Montar un remoto como unidad de Windows (requiere [WinFsp](https://winfsp.dev)). |
+| **Explorador Pro** | Hasta 8 pestañas por panel con historial y restauración entre sesiones, favoritos, paleta de comandos `Ctrl+K`, mapa de ocupación interactivo (Treemap), caché de carpetas, columna Tipo, tamaños de carpetas bajo demanda, filtro instantáneo, búsqueda recursiva, menú contextual con comandos PowerShell y propiedades con hash MD5/SHA-1. |
 | **Trabajos simultáneos y motor en segundo plano** | Varios trabajos distintos en paralelo (de 1 a 8 configurables) con cola, prioridad, pausa de cola y cancelación individual. Motor en segundo plano `rclone rcd` opcional para tareas compatibles y modo directo automático para simulaciones, bidireccional y Google Drive optimizado. |
 | **Seguimiento** | Ver transferencias con su velocidad (KB/s o MB/s) y una gráfica en tiempo real, elementos completados e historial de operaciones; cambio del límite de velocidad en vivo y confirmación antes de salir si hay transferencias activas. |
 | **Velocidad en Google Drive** | Ajusta rclone automáticamente para remotos de Drive (más transferencias en paralelo y ritmo de peticiones más rápido): en pruebas con archivos pequeños fue unas 3 veces más rápido (de ~0,7 a ~2,4 archivos por segundo; el ritmo exacto depende del momento y de tu cuenta). Se puede desactivar en Ajustes. |
@@ -46,13 +47,13 @@ Rclone Lite es una interfaz gráfica en español para [rclone](https://rclone.or
 
 ## Instalación
 
-1. Descarga **`RcloneLite-Setup-1.7.0.exe`** desde [la última versión](https://github.com/GonzaloCN-Dev/rclone-lite/releases/latest).
+1. Descarga **`RcloneLite-Setup-1.8.0.exe`** desde [la última versión](https://github.com/GonzaloCN-Dev/rclone-lite/releases/latest).
 2. Ejecuta el instalador. No requiere permisos de administrador para instalarse en tu usuario.
 3. Inicia Rclone Lite desde el menú Inicio.
 
 El instalador incluye el runtime de Visual C++ y comprueba si **rclone** y **WinFsp** están en el equipo: si faltan, te ofrece descargarlos e instalarlos (con verificación SHA-256). **WinFsp solo es necesario para montar unidades.** El instalador es x64 para Windows 10/11. No está firmado, por lo que Windows SmartScreen puede mostrar un aviso de editor desconocido.
 
-También puedes descargar el instalador directamente: **[RcloneLite-Setup-1.7.0.exe](https://github.com/GonzaloCN-Dev/rclone-lite/releases/download/v1.7.0/RcloneLite-Setup-1.7.0.exe)**.
+También puedes descargar el instalador directamente: **[RcloneLite-Setup-1.8.0.exe](https://github.com/GonzaloCN-Dev/rclone-lite/releases/download/v1.8.0/RcloneLite-Setup-1.8.0.exe)**.
 
 ## Requisitos
 
@@ -76,7 +77,7 @@ El ejecutable queda en `build\RcloneLite.exe`, junto a `slint_cpp.dll`. Para gen
 powershell -ExecutionPolicy Bypass -File .\installer\build-installer.ps1
 ```
 
-El instalador queda en `dist\RcloneLite-Setup-1.7.0.exe`.
+El instalador queda en `dist\RcloneLite-Setup-1.8.0.exe`.
 
 Las pruebas unitarias y de integración se ejecutan con `ctest --test-dir build --output-on-failure`. Para la integración con rclone real, define `RCLONE_EXE` con la ruta a `rclone.exe`; si no está definida, esa prueba se omite.
 
@@ -120,7 +121,7 @@ Hecho con cuidado para que gestionar tus archivos en la nube sea más sencillo.
 
 ### Download
 
-Download **[RcloneLite-Setup-1.7.0.exe](https://github.com/GonzaloCN-Dev/rclone-lite/releases/latest)** for 64-bit Windows 10/11. The installer includes the Visual C++ runtime and offers to download rclone and WinFsp (SHA-256 verified) when they are missing. WinFsp is only needed for drive mounts. The installer is unsigned, so SmartScreen may warn about an unknown publisher.
+Download **[RcloneLite-Setup-1.8.0.exe](https://github.com/GonzaloCN-Dev/rclone-lite/releases/latest)** for 64-bit Windows 10/11. The installer includes the Visual C++ runtime and offers to download rclone and WinFsp (SHA-256 verified) when they are missing. WinFsp is only needed for drive mounts. The installer is unsigned, so SmartScreen may warn about an unknown publisher.
 
 ### Build
 
