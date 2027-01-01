@@ -248,6 +248,7 @@ int main(int argc, char **argv)
     run_rclone_manager_tests();
     run_vfs_cache_tests();
     run_vfs_algo_tests();
+    run_tabs_tests();
 
     std::cout << "All logic tests passed.\n";
     return 0;

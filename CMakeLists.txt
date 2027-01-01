@@ -87,6 +87,7 @@ if(BUILD_TESTING)
         tests/rclone_manager_tests.cpp
         tests/vfs_cache_tests.cpp
         tests/vfs_algo_tests.cpp
+        tests/tabs_tests.cpp
         src/vfs.cpp
         src/explorer_store.cpp
         src/daemon.cpp

@@ -112,4 +112,24 @@ std::string build_ps_rclone_command(const std::string &exe, const std::string &c
                                     const std::string &dst, bool dry_run = false,
                                     const std::string &extra_args_ps = "");
 
+class TabCollection {
+public:
+    TabCollection();
+    size_t add_tab(int side, const std::string &id);
+    bool remove_tab(int side, const std::string &id);
+    bool select_index(int side, size_t idx);
+    bool select_id(int side, const std::string &id);
+    size_t count(int side) const;
+    size_t active_index(int side) const;
+    std::string active_id(int side) const;
+    std::string id_at(int side, size_t i) const;
+    std::vector<std::string> ids(int side) const;
+    int index_of_id(int side, const std::string &id) const;
+    void set_tabs(int side, std::vector<std::string> ids, int active_idx);
+
+private:
+    std::vector<std::vector<std::string>> sides_ { {}, {} };
+    size_t active_[2] = { 0, 0 };
+};
+
 } // namespace rl

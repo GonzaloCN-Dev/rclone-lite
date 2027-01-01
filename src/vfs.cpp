@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <deque>
+#include <map>
 
 namespace rl {
 
@@ -190,13 +192,390 @@ std::string short_tab_title(const std::string &remote, const std::string &path)
     return seg.empty() ? p : seg;
 }
 
-WalkResult bfs_walk_files(const std::string &, const ListDirFn &, const std::function<bool(const std::string &)> &, size_t, const std::atomic<bool> *, const std::function<void(const WalkProgress &)> &) { return {}; }
-std::string parent_rel_path(const std::string &) { return {}; }
-std::vector<TreeItem> tree_children_for_prefix(const std::vector<Entry> &, const std::string &) { return {}; }
-std::vector<TreeCell> squarify_layout(const std::vector<TreeItem> &, float, float, float, float, size_t) { return {}; }
-int fuzzy_score(const std::string &, const std::string &) { return -1; }
-std::vector<CommandItem> rank_commands(const std::vector<CommandItem> &, const std::string &, size_t) { return {}; }
-std::string quote_ps_arg(const std::string &s) { return s; }
-std::string build_ps_rclone_command(const std::string &, const std::string &, const std::string &, const std::string &, const std::string &, bool, const std::string &) { return {}; }
+namespace {
+
+std::string norm_dir_key(std::string s)
+{
+    std::replace(s.begin(), s.end(), '\\', '/');
+    while (s.size() > 1 && s.back() == '/' && s[s.size() - 2] != ':')
+        s.pop_back();
+    return s;
+}
+
+} // namespace
+
+WalkResult bfs_walk_files(const std::string &root_spec, const ListDirFn &list_fn,
+                          const std::function<bool(const std::string &name)> &keep_name,
+                          size_t max_files, const std::atomic<bool> *cancel,
+                          const std::function<void(const WalkProgress &)> &on_progress)
+{
+    WalkResult res;
+    struct Node {
+        std::string spec, rel, first_dir;
+    };
+    std::deque<Node> q;
+    const std::string root_key = norm_dir_key(root_spec);
+    q.push_back({ root_spec, "", "" });
+    std::set<std::string> visited { root_key };
+    int64_t files_seen = 0;
+
+    while (!q.empty() && !res.truncated) {
+        if (cancel && cancel->load()) {
+            res.cancelled = true;
+            break;
+        }
+        Node node = std::move(q.front());
+        q.pop_front();
+        std::string err;
+        auto entries = list_fn ? list_fn(node.spec, err) : std::nullopt;
+        if (!entries) {
+            // Unreadable subfolder: continue with remaining branches.
+            continue;
+        }
+        res.dirs_visited++;
+        for (const auto &e : *entries) {
+            if (cancel && cancel->load()) {
+                res.cancelled = true;
+                break;
+            }
+            const std::string child_rel = node.rel.empty() ? e.name : node.rel + "/" + e.name;
+            if (e.is_dir) {
+                std::string child_spec = join_path(node.spec, e.name);
+                const std::string ckey = norm_dir_key(child_spec);
+                if (!ckey.empty() && visited.insert(ckey).second)
+                    q.push_back({ std::move(child_spec), child_rel, node.first_dir.empty() ? e.name : node.first_dir });
+            } else {
+                if (files_seen >= static_cast<int64_t>(max_files)) {
+                    res.truncated = true;
+                    break;
+                }
+                const int64_t sz = std::max<int64_t>(0, e.size);
+                files_seen++;
+                res.total_bytes += sz;
+                if (!node.first_dir.empty())
+                    res.top_dir_bytes[node.first_dir] += sz;
+                if (!keep_name || keep_name(e.name)) {
+                    Entry f = e;
+                    f.name = child_rel;
+                    res.files.push_back(std::move(f));
+                }
+            }
+        }
+        if (on_progress)
+            on_progress({ res.dirs_visited, files_seen, res.total_bytes });
+    }
+    return res;
+}
+
+std::string parent_rel_path(const std::string &rel)
+{
+    std::string s = rel;
+    std::replace(s.begin(), s.end(), '\\', '/');
+    while (!s.empty() && s.back() == '/')
+        s.pop_back();
+    const size_t slash = s.find_last_of('/');
+    return slash == std::string::npos ? std::string() : s.substr(0, slash);
+}
+
+std::vector<TreeItem> tree_children_for_prefix(const std::vector<Entry> &walk_files,
+                                               const std::string &focus_rel)
+{
+    std::string focus = focus_rel;
+    std::replace(focus.begin(), focus.end(), '\\', '/');
+    while (!focus.empty() && focus.back() == '/')
+        focus.pop_back();
+    const std::string prefix = focus.empty() ? "" : focus + "/";
+
+    std::vector<TreeItem> out;
+    std::map<std::string, size_t> dir_index;
+    for (const auto &f : walk_files) {
+        std::string name = f.name;
+        std::replace(name.begin(), name.end(), '\\', '/');
+        if (!prefix.empty() && name.rfind(prefix, 0) != 0)
+            continue;
+        const std::string rest = name.substr(prefix.size());
+        if (rest.empty())
+            continue;
+        const int64_t sz = std::max<int64_t>(0, f.size);
+        const size_t slash = rest.find('/');
+        if (slash == std::string::npos) {
+            out.push_back({ rest, name, sz, false });
+        } else {
+            const std::string dname = rest.substr(0, slash);
+            auto it = dir_index.find(dname);
+            if (it == dir_index.end()) {
+                dir_index[dname] = out.size();
+                out.push_back({ dname, prefix + dname, sz, true });
+            } else {
+                out[it->second].size += sz;
+            }
+        }
+    }
+    return out;
+}
+
+namespace {
+
+struct LayoutEntry {
+    TreeItem item;
+    double area = 0;
+    int shade = 0;
+};
+
+double row_worst(const std::vector<const LayoutEntry *> &row, double side)
+{
+    if (row.empty() || side <= 0)
+        return 1e30;
+    double sum = 0, mn = 1e30, mx = 0;
+    for (const auto *e : row) {
+        sum += e->area;
+        mn = std::min(mn, e->area);
+        mx = std::max(mx, e->area);
+    }
+    if (mn <= 0)
+        mn = 1e-9;
+    const double s2 = side * side;
+    return std::max((s2 * mx) / (sum * sum), (sum * sum) / (s2 * mn));
+}
+
+} // namespace
+
+std::vector<TreeCell> squarify_layout(const std::vector<TreeItem> &items, float x, float y, float w,
+                                      float h, size_t max_cells)
+{
+    std::vector<TreeItem> pos;
+    for (const auto &it : items)
+        if (it.size > 0)
+            pos.push_back(it);
+    if (pos.empty() || w <= 0 || h <= 0)
+        return {};
+    std::stable_sort(pos.begin(), pos.end(), [](const TreeItem &a, const TreeItem &b) { return a.size > b.size; });
+
+    if (max_cells == 0)
+        max_cells = 1;
+    if (pos.size() > max_cells) {
+        std::vector<TreeItem> grouped;
+        for (size_t i = 0; i < max_cells - 1; ++i)
+            grouped.push_back(pos[i]);
+        int64_t rest_sum = 0;
+        size_t rest_count = 0;
+        for (size_t i = max_cells - 1; i < pos.size(); ++i) {
+            rest_sum += pos[i].size;
+            ++rest_count;
+        }
+        grouped.push_back({ "Otros (" + std::to_string(rest_count) + ")", "__otros__", rest_sum, false });
+        pos = std::move(grouped);
+    }
+
+    double total = 0;
+    for (const auto &p : pos)
+        total += static_cast<double>(p.size);
+    if (total <= 0)
+        return {};
+    const double scale = (static_cast<double>(w) * static_cast<double>(h)) / total;
+
+    std::vector<LayoutEntry> entries;
+    entries.reserve(pos.size());
+    for (size_t i = 0; i < pos.size(); ++i)
+        entries.push_back({ pos[i], std::max(1e-9, static_cast<double>(pos[i].size) * scale), static_cast<int>(i % 8) });
+
+    std::map<const LayoutEntry *, TreeCell> cells_by_ptr;
+    std::vector<const LayoutEntry *> remaining;
+    for (auto &e : entries)
+        remaining.push_back(&e);
+
+    double rx = x, ry = y, rw = w, rh = h;
+    size_t head = 0;
+    while (head < remaining.size() && rw > 1e-4 && rh > 1e-4) {
+        const double side = std::min(rw, rh);
+        std::vector<const LayoutEntry *> row { remaining[head++] };
+        while (head < remaining.size()) {
+            std::vector<const LayoutEntry *> trial = row;
+            trial.push_back(remaining[head]);
+            if (row_worst(trial, side) <= row_worst(row, side)) {
+                row = std::move(trial);
+                ++head;
+            } else {
+                break;
+            }
+        }
+
+        double sum_area = 0;
+        for (const auto *e : row)
+            sum_area += e->area;
+
+        if (rw < rh) {
+            const double row_h = sum_area / rw;
+            double cx = rx;
+            const double right_edge = rx + rw;
+            for (size_t i = 0; i < row.size(); ++i) {
+                double cw = i + 1 == row.size() ? std::max(0.0, right_edge - cx)
+                                               : (rw > 0 ? row[i]->area / row_h : 0.0);
+                TreeCell tc;
+                tc.label = row[i]->item.label;
+                tc.rel_path = row[i]->item.rel_path;
+                tc.size = row[i]->item.size;
+                tc.is_dir = row[i]->item.is_dir;
+                tc.shade = row[i]->shade;
+                tc.x = static_cast<float>(cx);
+                tc.y = static_cast<float>(ry);
+                tc.w = static_cast<float>(std::max(0.0, cw));
+                tc.h = static_cast<float>(std::max(0.0, row_h));
+
+
+
+
+                cells_by_ptr.emplace(row[i], std::move(tc));
+                cx += cw;
+            }
+            ry += row_h;
+            rh -= row_h;
+        } else {
+            const double row_w = sum_area / rh;
+            double cy = ry;
+            const double bottom_edge = ry + rh;
+            for (size_t i = 0; i < row.size(); ++i) {
+                double ch = i + 1 == row.size() ? std::max(0.0, bottom_edge - cy)
+                                               : (rh > 0 ? row[i]->area / row_w : 0.0);
+                TreeCell tc;
+                tc.label = row[i]->item.label;
+                tc.rel_path = row[i]->item.rel_path;
+                tc.size = row[i]->item.size;
+                tc.is_dir = row[i]->item.is_dir;
+                tc.shade = row[i]->shade;
+                tc.x = static_cast<float>(rx);
+                tc.y = static_cast<float>(cy);
+                tc.w = static_cast<float>(std::max(0.0, row_w));
+                tc.h = static_cast<float>(std::max(0.0, ch));
+                cells_by_ptr.emplace(row[i], std::move(tc));
+                cy += ch;
+            }
+            rx += row_w;
+            rw -= row_w;
+        }
+    }
+
+    std::vector<TreeCell> out;
+    out.reserve(entries.size());
+    for (auto &e : entries) {
+        auto it = cells_by_ptr.find(&e);
+        if (it != cells_by_ptr.end())
+            out.push_back(it->second);
+    }
+    return out;
+}
+
+namespace {
+
+int word_fuzzy_score(const std::string &word, const std::string &title_l)
+{
+    const size_t pos = title_l.find(word);
+    if (pos != std::string::npos)
+        return pos == 0 ? 1000 : static_cast<int>(std::max<int64_t>(200, 600 - static_cast<int64_t>(pos)));
+
+    // Subsequence fallback with compactness penalty.
+    size_t tpos = 0, first_match = 0, last_match = 0, matched = 0;
+    for (char ch : word) {
+        tpos = title_l.find(ch, tpos);
+        if (tpos == std::string::npos)
+            return -1;
+        if (matched == 0)
+            first_match = tpos;
+        last_match = tpos;
+        ++matched;
+        ++tpos;
+    }
+    const int span = static_cast<int>(last_match - first_match);
+    return std::max(20, 180 - span * 2);
+}
+
+} // namespace
+
+int fuzzy_score(const std::string &query, const std::string &title)
+{
+    const auto words = words_of(query);
+    if (words.empty())
+        return 0;
+    const std::string tl = lower_ascii(title);
+    int total = 0;
+    for (const auto &w : words) {
+        const int ws = word_fuzzy_score(w, tl);
+        if (ws < 0)
+            return -1;
+        total += ws;
+    }
+    if (tl.rfind(lower_ascii(query), 0) == 0)
+        total += 500;
+    return total;
+}
+
+std::vector<CommandItem> rank_commands(const std::vector<CommandItem> &all, const std::string &query,
+                                       size_t max_results)
+{
+    struct Scored {
+        CommandItem item;
+        int score = 0;
+    };
+    std::vector<Scored> scored;
+    for (const auto &c : all) {
+        const int sc = fuzzy_score(query, c.title + " " + c.hint);
+        if (sc >= 0)
+            scored.push_back({ c, fuzzy_score(query, c.title) >= 0 ? fuzzy_score(query, c.title) : sc });
+    }
+    std::stable_sort(scored.begin(), scored.end(), [](const Scored &a, const Scored &b) {
+        if (a.score != b.score)
+            return a.score > b.score;
+        if (a.item.priority != b.item.priority)
+            return a.item.priority > b.item.priority;
+        return a.item.title < b.item.title;
+    });
+    std::vector<CommandItem> out;
+    for (size_t i = 0; i < scored.size() && i < max_results; ++i)
+        out.push_back(scored[i].item);
+    return out;
+}
+
+std::string quote_ps_arg(const std::string &s)
+{
+    std::string out = "'";
+    for (char c : s) {
+        if (c == '\'')
+            out += "''";
+        else
+            out += c;
+    }
+    out.push_back('\'');
+    return out;
+}
+
+std::string build_ps_rclone_command(const std::string &exe, const std::string &config_path,
+                                    const std::string &verb, const std::string &src,
+                                    const std::string &dst, bool dry_run,
+                                    const std::string &extra_args_ps)
+{
+    std::string out = "& " + quote_ps_arg(exe) + " " + quote_ps_arg(verb) + " " + quote_ps_arg(src);
+    if (!dst.empty())
+        out += " " + quote_ps_arg(dst);
+    if (!config_path.empty())
+        out += " '--config' " + quote_ps_arg(config_path);
+    if (dry_run)
+        out += " --dry-run";
+    if (!extra_args_ps.empty())
+        out += " " + extra_args_ps;
+    return out;
+}
+
+TabCollection::TabCollection() {}
+size_t TabCollection::add_tab(int, const std::string &) { return static_cast<size_t>(-1); }
+bool TabCollection::remove_tab(int, const std::string &) { return false; }
+bool TabCollection::select_index(int, size_t) { return false; }
+bool TabCollection::select_id(int, const std::string &) { return false; }
+size_t TabCollection::count(int side) const { return side == 0 || side == 1 ? sides_[side].size() : 0; }
+size_t TabCollection::active_index(int) const { return 0; }
+std::string TabCollection::active_id(int) const { return {}; }
+std::string TabCollection::id_at(int, size_t) const { return {}; }
+std::vector<std::string> TabCollection::ids(int) const { return {}; }
+int TabCollection::index_of_id(int, const std::string &) const { return -1; }
+void TabCollection::set_tabs(int, std::vector<std::string>, int) {}
 
 } // namespace rl
